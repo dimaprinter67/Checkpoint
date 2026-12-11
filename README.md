@@ -1,4 +1,4 @@
-# SuperOrienteer 2.0.0
+# SuperOrienteering 2.1.0
 
 Android-приложение для спортивного ориентирования с QR- и NFC-отметками. GPS не используется.
 
