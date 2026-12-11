@@ -35,8 +35,6 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import org.json.JSONArray
-import org.json.JSONObject
 
 private const val CHANNEL_ID = "super_orienteer_live"
 private const val NOTIFICATION_ID = 42
@@ -57,9 +55,9 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         }
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
-                primary = Color(0xFF126B3A), secondary = Color(0xFFFF7A1A),
-                tertiary = Color(0xFF8BC34A), background = Color(0xFFF3F7F2),
-                surface = Color(0xFFFFFFFF)
+                primary = Color(0xFF176B45), secondary = Color(0xFF75A98B),
+                background = Color(0xFFF3F6F2), surface = Color(0xFFFFFFFF),
+                surfaceVariant = Color(0xFFE8EFE8)
             )) { SuperOrienteerScreen(this) { onNfcRead = it } }
         }
     }
@@ -124,24 +122,21 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var mapUri by remember { mutableStateOf(prefs.getString("map_uri", null)) }
     var pointCount by remember { mutableIntStateOf(prefs.getInt("point_count", 8)) }
     var codes by remember { mutableStateOf(prefs.getString("codes", "")!!.split("|").filter { it.contains("=") }.associate { it.substringBefore("=") to it.substringAfter("=") }) }
-    // Restore the active or completed run after process death / app restart.
-    val savedVisits = remember {
-        runCatching {
-            val array = JSONArray(prefs.getString("run_visits", "[]") ?: "[]")
-            List(array.length()) { index ->
-                val item = array.getJSONObject(index)
-                Visit(item.getString("point"), item.optString("source", "—"),
-                    item.getLong("at"), item.optInt("penalty", 0))
-            }
-        }.getOrDefault(emptyList())
-    }
-    var visits by remember { mutableStateOf(savedVisits) }
-    var startedAt by remember { mutableLongStateOf(prefs.getLong("run_started_at", 0L)) }
+    fun loadVisits(): List<Visit> = prefs.getString("run_visits", "").orEmpty()
+        .split(";").filter { it.isNotBlank() }.mapNotNull { row ->
+            val parts = row.split("~")
+            if (parts.size != 4) null else Visit(
+                point = parts[0], source = parts[1],
+                at = parts[2].toLongOrNull() ?: return@mapNotNull null,
+                penalty = parts[3].toIntOrNull() ?: 0
+            )
+        }
+    var visits by remember { mutableStateOf(loadVisits()) }
+    var startedAt by remember { mutableLongStateOf(prefs.getLong("run_started", 0L)) }
     var finished by remember { mutableStateOf(prefs.getBoolean("run_finished", false)) }
     var finishedAt by remember { mutableLongStateOf(prefs.getLong("run_finished_at", 0L)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var message by remember { mutableStateOf(tr("Настройте маршрут перед стартом", "Set up the course before starting", "Richte zuerst die Strecke ein")) }
-    var manualCode by remember { mutableStateOf("") }
     var assignKey by remember { mutableStateOf<String?>(null) }
     var showSetup by remember { mutableStateOf(false) }
     var showMapTools by remember { mutableStateOf(false) }
@@ -152,17 +147,10 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             .putInt("point_count", pointCount)
             .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
     }
-    // Persist every checkpoint immediately so Android closing the process
-    // does not erase the participant's progress.
-    LaunchedEffect(visits, startedAt, finished, finishedAt) {
-        val array = JSONArray()
-        visits.forEach { visit ->
-            array.put(JSONObject().put("point", visit.point).put("source", visit.source)
-                .put("at", visit.at).put("penalty", visit.penalty))
-        }
+    fun persistRun() {
         prefs.edit()
-            .putString("run_visits", array.toString())
-            .putLong("run_started_at", startedAt)
+            .putString("run_visits", visits.joinToString(";") { "${it.point}~${it.source}~${it.at}~${it.penalty}" })
+            .putLong("run_started", startedAt)
             .putBoolean("run_finished", finished)
             .putLong("run_finished_at", finishedAt)
             .apply()
@@ -172,6 +160,11 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         val key = assignKey ?: return
         val code = raw.trim()
         if (code.isBlank()) { message = tr("Пустой код", "Empty code", "Leerer Code"); return }
+        val alreadyUsed = codes.entries.firstOrNull { it.key != key && it.value.equals(code, true) }
+        if (alreadyUsed != null) {
+            message = tr("Эта метка уже назначена: ${alreadyUsed.key}", "This tag is already assigned to ${alreadyUsed.key}", "Diese Marke ist bereits ${alreadyUsed.key} zugewiesen")
+            return
+        }
         codes = codes + (key to code)
         assignKey = null
         persist()
@@ -179,32 +172,68 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     }
     fun processCode(raw: String, source: String) {
         val code = raw.trim()
+        if (code.isBlank()) {
+            message = tr("Пустая метка", "Empty tag", "Leere Marke")
+            return
+        }
         val key = codes.entries.firstOrNull { it.value.equals(code, true) }?.key
-        if (key == null) { message = tr("Неизвестная метка: $code", "Unknown tag: $code", "Unbekannte Marke: $code"); return }
-        if (visits.any { it.point == key }) { message = tr("Эта точка уже пройдена", "This point was already visited", "Dieser Punkt wurde bereits besucht"); return }
-        if (startedAt == 0L && key != "START") { message = tr("Сначала отсканируйте СТАРТ", "Scan START first", "Zuerst START scannen"); return }
+        if (key == null) {
+            message = tr("Метка не назначена маршруту", "This tag is not assigned to the course", "Diese Marke ist der Strecke nicht zugewiesen")
+            return
+        }
+        if (visits.any { it.point == key }) {
+            message = tr("Эта точка уже отмечена", "This point has already been recorded", "Dieser Punkt wurde bereits erfasst")
+            return
+        }
+        if (startedAt == 0L && key != "START") {
+            message = tr("Сначала отметьте СТАРТ", "Record START first", "Zuerst START markieren")
+            return
+        }
         if (key == "START") {
-            if (startedAt != 0L) { message = tr("Старт уже был", "Start already recorded", "Start wurde bereits erfasst"); return }
+            if (startedAt != 0L) {
+                message = tr("Старт уже отмечен", "START has already been recorded", "START wurde bereits markiert")
+                return
+            }
             startedAt = System.currentTimeMillis()
             visits = visits + Visit("START", source, startedAt, 0)
-            message = tr("Старт! Удачи!", "Started! Good luck!", "Start! Viel Erfolg!")
+            persistRun()
+            message = tr("Старт! Удачного ориентирования!", "Started! Have a great course!", "Start! Viel Erfolg!")
             return
         }
         if (key == "FINISH") {
-            if (visits.size < pointCount + 1) { message = tr("Не все контрольные точки пройдены", "Not all checkpoints visited", "Noch nicht alle Kontrollpunkte besucht"); return }
+            val visitedCount = visits.count { it.point.startsWith("CP") }
+            if (visitedCount < pointCount) {
+                val remaining = pointCount - visitedCount
+                message = tr("Осталось контрольных точек: $remaining", "Checkpoints remaining: $remaining", "Verbleibende Kontrollpunkte: $remaining")
+                return
+            }
             finishedAt = System.currentTimeMillis()
             visits = visits + Visit("FINISH", source, finishedAt, 0)
             finished = true
-            message = tr("Финиш! Маршрут завершён", "Finish! Course completed", "Ziel! Strecke beendet")
+            persistRun()
+            message = tr("Финиш! Результат сохранён", "Finished! Result saved", "Ziel! Ergebnis gespeichert")
             activity.clearRunNotification()
             return
         }
+
         val number = key.removePrefix("CP").toIntOrNull()
-        if (number == null || number !in 1..pointCount) { message = tr("Неверный номер точки", "Invalid checkpoint number", "Ungültige Kontrollpunktnummer"); return }
-        val next = visits.count { it.point.startsWith("CP") } + 1
-        val penalty = if (number != next) 1 else 0
-        visits = visits + Visit(key, source, System.currentTimeMillis(), penalty)
-        message = if (penalty > 0) tr("Неверный порядок! Штраф +1 минута", "Wrong order! +1 minute penalty", "Falsche Reihenfolge! +1 Minute") else tr("Точка $number найдена", "Checkpoint $number found", "Kontrollpunkt $number gefunden")
+        if (number == null || number !in 1..pointCount) {
+            message = tr("Точка не входит в маршрут", "Checkpoint is not part of this course", "Kontrollpunkt gehört nicht zur Strecke")
+            return
+        }
+        val visitedNumbers = visits.mapNotNull {
+            if (it.point.startsWith("CP")) it.point.removePrefix("CP").toIntOrNull() else null
+        }.toSet()
+        val expectedNumber = (1..pointCount).firstOrNull { it !in visitedNumbers }
+        val penaltyMinutes = if (number == expectedNumber) 0 else 1
+        val timestamp = System.currentTimeMillis()
+        visits = visits + Visit(key, source, timestamp, penaltyMinutes)
+        persistRun()
+        message = if (penaltyMinutes > 0) {
+            tr("Не по порядку: +1 минута штрафа", "Out of order: +1 minute penalty", "Falsche Reihenfolge: +1 Minute Strafe")
+        } else {
+            tr("Контрольная точка $number отмечена", "Checkpoint $number recorded", "Kontrollpunkt $number erfasst")
+        }
     }
 
     // Keep the NFC callback connected to the latest Compose state and functions.
@@ -262,19 +291,18 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE6F2E8))
-                ) {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFE7F1EA))) {
                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(tr("ОБЩЕЕ ВРЕМЯ С УЧЁТОМ ШТРАФОВ", "TOTAL TIME INCLUDING PENALTIES", "GESAMTZEIT MIT STRAFEN"), style = MaterialTheme.typography.labelSmall)
-                        Text(formatTime(effective), style = MaterialTheme.typography.displaySmall, color = Color(0xFF105C32))
-                        Text(tr("Чистое время: ${formatTime(elapsed)} • Штраф: +$penalty мин", "Actual: ${formatTime(elapsed)} • Penalty: +$penalty min", "Zeit: ${formatTime(elapsed)} • Strafe: +$penalty Min"))
+                        Text(formatTime(effective), style = MaterialTheme.typography.displaySmall, color = Color(0xFF145C3A))
+                        Text(tr("Чистое время ${formatTime(elapsed)}", "Course time ${formatTime(elapsed)}", "Laufzeit ${formatTime(elapsed)}"))
+                        Text(tr("Штрафы: +${penalty} мин", "Penalties: +${penalty} min", "Strafen: +${penalty} Min"), color = if (penalty > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { showSetup = true }, enabled = startedAt == 0L) { Icon(Icons.Default.Settings, null); Text(tr("Маршрут", "Course", "Strecke")) }
                             OutlinedButton(onClick = {
-                                startedAt = 0L; visits = emptyList(); finished = false; finishedAt = 0L; activity.clearRunNotification()
+                                startedAt = 0L; finishedAt = 0L; visits = emptyList(); finished = false
+                                persistRun()
+                                activity.clearRunNotification()
                                 message = tr("Прохождение сброшено", "Run reset", "Lauf zurückgesetzt")
                             }) { Icon(Icons.Default.Refresh, null); Text(tr("Сброс", "Reset", "Zurücksetzen")) }
                         }
@@ -311,15 +339,29 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                     Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(tr("Сканирование", "Scanning", "Scannen"), style = MaterialTheme.typography.titleMedium)
                         Button(onClick = scanner, modifier = Modifier.fillMaxWidth(), enabled = !finished) { Icon(Icons.Default.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text(if (assignKey != null) tr("Сканировать и назначить метку", "Scan and assign tag", "Scannen und zuweisen") else tr("Сканировать QR", "Scan QR", "QR scannen")) }
-                        Text(tr("NFC включён: поднесите телефон к метке", "NFC ready: tap phone on a tag", "NFC bereit: Telefon an Tag halten"), style = MaterialTheme.typography.bodySmall)
-                        if (assignKey != null) Text(tr("Ожидается метка для: $assignKey", "Waiting to assign: $assignKey", "Warte auf Zuweisung: $assignKey"), color = MaterialTheme.colorScheme.primary)
-                        OutlinedTextField(manualCode, { manualCode = it }, label = { Text(tr("Тестовый код", "Test code", "Testcode")) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        OutlinedButton(onClick = { if (assignKey != null) bindCode(manualCode) else processCode(manualCode, "TEST"); manualCode = "" }, modifier = Modifier.fillMaxWidth()) { Text(tr("Применить код", "Use code", "Code verwenden")) }
+                        Text(tr("Отметка доступна через QR-сканер или NFC. GPS не используется.", "Record checkpoints with QR or NFC. GPS is not used.", "Kontrollpunkte per QR oder NFC erfassen. GPS wird nicht verwendet."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (assignKey != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(tr("Поднесите метку для: $assignKey", "Scan tag for: $assignKey", "Marke scannen für: $assignKey"), color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { assignKey = null }) { Text(tr("Отмена", "Cancel", "Abbrechen")) }
+                            }
+                        }
                         Text(message, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
             item { Text(tr("История", "History", "Verlauf"), style = MaterialTheme.typography.titleMedium) }
+            if (visits.isEmpty()) {
+                item {
+                    Text(
+                        tr("Пока нет отметок. Нажмите «Маршрут», назначьте метки и отсканируйте СТАРТ.",
+                           "No records yet. Set up the course and scan START.",
+                           "Noch keine Markierungen. Strecke einrichten und START scannen."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             items(visits) { v ->
                 ListItem(
                     headlineContent = { Text(v.point) },
@@ -342,13 +384,14 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                     Text("$pointCount", style = MaterialTheme.typography.headlineMedium)
                     IconButton(onClick = { pointCount = (pointCount + 1).coerceAtMost(50); persist() }) { Icon(Icons.Default.Add, null) }
                 }
-                Text(tr("Назначьте уникальную QR/NFC-метку каждому пункту. Выберите пункт, затем отсканируйте его метку.", "Assign a unique QR/NFC tag to each point. Select a point, then scan its tag.", "Weisen Sie jedem Punkt einen eindeutigen QR/NFC-Tag zu."), style = MaterialTheme.typography.bodySmall)
+                Text(tr("Маршрут проходится по порядку: 1, 2, 3 и так далее. За каждую отметку не по порядку добавляется 1 минута.", "Visit checkpoints in order: 1, 2, 3, and so on. Each out-of-order visit adds 1 minute.", "Kontrollpunkte der Reihe nach besuchen. Jede falsche Reihenfolge kostet 1 Minute."), style = MaterialTheme.typography.bodySmall)
+                Text(tr("Назначенные метки: ${codes.size} из ${pointCount + 2}", "Assigned tags: ${codes.size} of ${pointCount + 2}", "Zugewiesene Marken: ${codes.size} von ${pointCount + 2}"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 val keys = listOf("START") + (1..pointCount).map { "CP%02d".format(it) } + listOf("FINISH")
                 keys.forEach { key ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if(key=="START") tr("СТАРТ", "START", "START") else if(key=="FINISH") tr("ФИНИШ", "FINISH", "ZIEL") else "№${key.removePrefix("CP").toInt()}", modifier = Modifier.weight(1f))
                         Text(codes[key]?.take(14) ?: tr("Не назначена", "Not assigned", "Nicht zugewiesen"), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { assignKey = key }) { Text(tr("Назначить", "Assign", "Zuweisen")) }
+                        TextButton(onClick = { assignKey = key; showSetup = false }) { Text(tr("Назначить", "Assign", "Zuweisen")) }
                     }
                 }
             }
@@ -359,12 +402,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
 
 @Composable
 fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(Modifier.padding(12.dp)) {
+    Card(modifier = modifier) {
+        Column(Modifier.padding(10.dp)) {
             Text(value, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
             Text(label, style = MaterialTheme.typography.labelSmall, color = Color.Gray)
         }
