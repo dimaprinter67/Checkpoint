@@ -35,6 +35,8 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 
 private const val CHANNEL_ID = "super_orienteer_live"
 private const val NOTIFICATION_ID = 42
@@ -55,8 +57,9 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         }
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
-                primary = Color(0xFF176B45), secondary = Color(0xFF75A98B),
-                background = Color(0xFFF5F7F5)
+                primary = Color(0xFF126B3A), secondary = Color(0xFFFF7A1A),
+                tertiary = Color(0xFF8BC34A), background = Color(0xFFF3F7F2),
+                surface = Color(0xFFFFFFFF)
             )) { SuperOrienteerScreen(this) { onNfcRead = it } }
         }
     }
@@ -121,9 +124,21 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var mapUri by remember { mutableStateOf(prefs.getString("map_uri", null)) }
     var pointCount by remember { mutableIntStateOf(prefs.getInt("point_count", 8)) }
     var codes by remember { mutableStateOf(prefs.getString("codes", "")!!.split("|").filter { it.contains("=") }.associate { it.substringBefore("=") to it.substringAfter("=") }) }
-    var visits by remember { mutableStateOf(emptyList<Visit>()) }
-    var startedAt by remember { mutableLongStateOf(0L) }
-    var finished by remember { mutableStateOf(false) }
+    // Restore the active or completed run after process death / app restart.
+    val savedVisits = remember {
+        runCatching {
+            val array = JSONArray(prefs.getString("run_visits", "[]") ?: "[]")
+            List(array.length()) { index ->
+                val item = array.getJSONObject(index)
+                Visit(item.getString("point"), item.optString("source", "—"),
+                    item.getLong("at"), item.optInt("penalty", 0))
+            }
+        }.getOrDefault(emptyList())
+    }
+    var visits by remember { mutableStateOf(savedVisits) }
+    var startedAt by remember { mutableLongStateOf(prefs.getLong("run_started_at", 0L)) }
+    var finished by remember { mutableStateOf(prefs.getBoolean("run_finished", false)) }
+    var finishedAt by remember { mutableLongStateOf(prefs.getLong("run_finished_at", 0L)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var message by remember { mutableStateOf(tr("Настройте маршрут перед стартом", "Set up the course before starting", "Richte zuerst die Strecke ein")) }
     var manualCode by remember { mutableStateOf("") }
@@ -137,6 +152,22 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             .putInt("point_count", pointCount)
             .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
     }
+    // Persist every checkpoint immediately so Android closing the process
+    // does not erase the participant's progress.
+    LaunchedEffect(visits, startedAt, finished, finishedAt) {
+        val array = JSONArray()
+        visits.forEach { visit ->
+            array.put(JSONObject().put("point", visit.point).put("source", visit.source)
+                .put("at", visit.at).put("penalty", visit.penalty))
+        }
+        prefs.edit()
+            .putString("run_visits", array.toString())
+            .putLong("run_started_at", startedAt)
+            .putBoolean("run_finished", finished)
+            .putLong("run_finished_at", finishedAt)
+            .apply()
+    }
+
     fun bindCode(raw: String) {
         val key = assignKey ?: return
         val code = raw.trim()
@@ -161,7 +192,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         }
         if (key == "FINISH") {
             if (visits.size < pointCount + 1) { message = tr("Не все контрольные точки пройдены", "Not all checkpoints visited", "Noch nicht alle Kontrollpunkte besucht"); return }
-            visits = visits + Visit("FINISH", source, System.currentTimeMillis(), 0)
+            finishedAt = System.currentTimeMillis()
+            visits = visits + Visit("FINISH", source, finishedAt, 0)
             finished = true
             message = tr("Финиш! Маршрут завершён", "Finish! Course completed", "Ziel! Strecke beendet")
             activity.clearRunNotification()
@@ -200,7 +232,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             mapUri = uri.toString(); persist()
         }
     }
-    val elapsed = if (startedAt == 0L) 0L else ((now - startedAt) / 1000).coerceAtLeast(0)
+    val runEnd = if (finished && finishedAt > 0L) finishedAt else now
+    val elapsed = if (startedAt == 0L) 0L else ((runEnd - startedAt) / 1000).coerceAtLeast(0)
     val penalty = visits.sumOf { it.penalty }
     val effective = elapsed + penalty * 60L
     val collected = visits.count { it.point.startsWith("CP") }
@@ -229,15 +262,19 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFE7F1EA))) {
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE6F2E8))
+                ) {
                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(tr("ОБЩЕЕ ВРЕМЯ С УЧЁТОМ ШТРАФОВ", "TOTAL TIME INCLUDING PENALTIES", "GESAMTZEIT MIT STRAFEN"), style = MaterialTheme.typography.labelSmall)
-                        Text(formatTime(effective), style = MaterialTheme.typography.displaySmall, color = Color(0xFF145C3A))
+                        Text(formatTime(effective), style = MaterialTheme.typography.displaySmall, color = Color(0xFF105C32))
                         Text(tr("Чистое время: ${formatTime(elapsed)} • Штраф: +$penalty мин", "Actual: ${formatTime(elapsed)} • Penalty: +$penalty min", "Zeit: ${formatTime(elapsed)} • Strafe: +$penalty Min"))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { showSetup = true }, enabled = startedAt == 0L) { Icon(Icons.Default.Settings, null); Text(tr("Маршрут", "Course", "Strecke")) }
                             OutlinedButton(onClick = {
-                                startedAt = 0L; visits = emptyList(); finished = false; activity.clearRunNotification()
+                                startedAt = 0L; visits = emptyList(); finished = false; finishedAt = 0L; activity.clearRunNotification()
                                 message = tr("Прохождение сброшено", "Run reset", "Lauf zurückgesetzt")
                             }) { Icon(Icons.Default.Refresh, null); Text(tr("Сброс", "Reset", "Zurücksetzen")) }
                         }
@@ -322,8 +359,12 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
 
 @Composable
 fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(modifier = modifier) {
-        Column(Modifier.padding(10.dp)) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(Modifier.padding(12.dp)) {
             Text(value, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
             Text(label, style = MaterialTheme.typography.labelSmall, color = Color.Gray)
         }
