@@ -1,3 +1,195 @@
+package com.checkpoint.app
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Bundle
+import android.os.Build
+import android.content.pm.PackageManager
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.Ndef
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val CHANNEL_ID = "super_orienteer_live"
+private const val NOTIFICATION_ID = 42
+
+data class Visit(val point: String, val source: String, val at: Long, val penalty: Int)
+
+class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
+    private var onNfcRead: ((String) -> Unit)? = null
+    private var nfcAdapter: NfcAdapter? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        nfcAdapter = NfcAdapter.getDefaultAdapter(this)
+        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(
+                primary = Color(0xFF176B45), secondary = Color(0xFF75A98B),
+                background = Color(0xFFF5F7F5)
+            )) { SuperOrienteerScreen(this) { onNfcRead = it } }
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(CHANNEL_ID, "Статистика забега", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    fun updateRunNotification(elapsed: Long, collected: Int, total: Int, penalty: Int) {
+        val text = "Время ${formatTime(elapsed + penalty * 60L)} • Точки $collected/$total • Штраф +${penalty} мин"
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("SuperOrienteer — забег идёт")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_STOPWATCH)
+            .build()
+        ContextCompat.getSystemService(this, NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
+    }
+
+    fun clearRunNotification() {
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        nfcAdapter?.enableReaderMode(this, this,
+            NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
+                NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V, Bundle())
+    }
+    override fun onPause() {
+        nfcAdapter?.disableReaderMode(this)
+        super.onPause()
+    }
+    override fun onTagDiscovered(tag: Tag) {
+        val value = try {
+            val ndef = Ndef.get(tag)
+            if (ndef != null) {
+                ndef.connect()
+                val payload = ndef.ndefMessage?.records?.firstOrNull()?.payload
+                ndef.close()
+                payload?.let { String(it, Charsets.UTF_8).trim().trim('\u0000') }
+            } else null
+        } catch (_: Exception) { null }
+        val id = value?.takeIf { it.isNotBlank() } ?: tag.id.joinToString("") { "%02X".format(it) }
+        runOnUiThread { onNfcRead?.invoke(id) }
+    }
+}
+
+private fun formatTime(seconds: Long): String =
+    "%02d:%02d:%02d".format(seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> Unit)?) -> Unit) {
+    val prefs = remember { activity.getSharedPreferences("super_orienteer", Context.MODE_PRIVATE) }
+    var language by remember { mutableStateOf(prefs.getString("lang", "ru") ?: "ru") }
+    fun tr(ru: String, en: String, de: String) = when (language) { "en" -> en; "de" -> de; else -> ru }
+    var mapUri by remember { mutableStateOf(prefs.getString("map_uri", null)) }
+    var pointCount by remember { mutableIntStateOf(prefs.getInt("point_count", 8)) }
+    var codes by remember { mutableStateOf(prefs.getString("codes", "")!!.split("|").filter { it.contains("=") }.associate { it.substringBefore("=") to it.substringAfter("=") }) }
+    var visits by remember { mutableStateOf(emptyList<Visit>()) }
+    var startedAt by remember { mutableLongStateOf(0L) }
+    var finished by remember { mutableStateOf(false) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var message by remember { mutableStateOf(tr("Настройте маршрут перед стартом", "Set up the course before starting", "Richte zuerst die Strecke ein")) }
+    var manualCode by remember { mutableStateOf("") }
+    var assignKey by remember { mutableStateOf<String?>(null) }
+    var showSetup by remember { mutableStateOf(false) }
+    var showMapTools by remember { mutableStateOf(false) }
+    var mapFilter by remember { mutableStateOf("normal") }
+
+    fun persist() {
+        prefs.edit().putString("lang", language).putString("map_uri", mapUri)
+            .putInt("point_count", pointCount)
+            .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
+    }
+    fun bindCode(raw: String) {
+        val key = assignKey ?: return
+        val code = raw.trim()
+        if (code.isBlank()) { message = tr("Пустой код", "Empty code", "Leerer Code"); return }
+        codes = codes + (key to code)
+        assignKey = null
+        persist()
+        message = tr("Метка назначена: $key", "Tag assigned: $key", "Marke zugewiesen: $key")
+    }
+    fun processCode(raw: String, source: String) {
+        val code = raw.trim()
+        val key = codes.entries.firstOrNull { it.value.equals(code, true) }?.key
+        if (key == null) { message = tr("Неизвестная метка: $code", "Unknown tag: $code", "Unbekannte Marke: $code"); return }
+        if (visits.any { it.point == key }) { message = tr("Эта точка уже пройдена", "This point was already visited", "Dieser Punkt wurde bereits besucht"); return }
+        if (startedAt == 0L && key != "START") { message = tr("Сначала отсканируйте СТАРТ", "Scan START first", "Zuerst START scannen"); return }
+        if (key == "START") {
+            if (startedAt != 0L) { message = tr("Старт уже был", "Start already recorded", "Start wurde bereits erfasst"); return }
+            startedAt = System.currentTimeMillis()
+            visits = visits + Visit("START", source, startedAt, 0)
+            message = tr("Старт! Удачи!", "Started! Good luck!", "Start! Viel Erfolg!")
+            return
+        }
+        if (key == "FINISH") {
+            if (visits.size < pointCount + 1) { message = tr("Не все контрольные точки пройдены", "Not all checkpoints visited", "Noch nicht alle Kontrollpunkte besucht"); return }
+            visits = visits + Visit("FINISH", source, System.currentTimeMillis(), 0)
+            finished = true
+            message = tr("Финиш! Маршрут завершён", "Finish! Course completed", "Ziel! Strecke beendet")
+            activity.clearRunNotification()
+            return
+        }
+        val number = key.removePrefix("CP").toIntOrNull()
+        if (number == null || number !in 1..pointCount) { message = tr("Неверный номер точки", "Invalid checkpoint number", "Ungültige Kontrollpunktnummer"); return }
+        val next = visits.count { it.point.startsWith("CP") } + 1
+        val penalty = if (number != next) 1 else 0
+        visits = visits + Visit(key, source, System.currentTimeMillis(), penalty)
+        message = if (penalty > 0) tr("Неверный порядок! Штраф +1 минута", "Wrong order! +1 minute penalty", "Falsche Reihenfolge! +1 Minute") else tr("Точка $number найдена", "Checkpoint $number found", "Kontrollpunkt $number gefunden")
+    }
+
+    // Keep the NFC callback connected to the latest Compose state and functions.
+    val latestNfcHandler by rememberUpdatedState(
+        newValue = { value: String ->
+            if (assignKey != null) bindCode(value) else processCode(value, "NFC")
+        }
+    )
+    LaunchedEffect(Unit) {
+        setNfcListener { value -> latestNfcHandler(value) }
+    }
+    LaunchedEffect(startedAt, finished, visits, pointCount) {
+        while (true) {
+            now = System.currentTimeMillis()
+            if (startedAt > 0L && !finished) {
+                val elapsed = (now - startedAt) / 1000
+                activity.updateRunNotification(elapsed, visits.count { it.point.startsWith("CP") }, pointCount, visits.sumOf { it.penalty })
             }
             delay(1000)
         }
