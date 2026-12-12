@@ -51,6 +51,8 @@ import coil.compose.AsyncImage
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -386,6 +388,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
+    var showAccount by remember { mutableStateOf(false) }
+    var cloudAccount by remember { mutableStateOf(SupabaseRepository.currentAccount(activity)) }
     var achievementKeys by remember { mutableStateOf(prefs.getStringSet("achievements", emptySet())?.toSet() ?: emptySet()) }
     var completedRuns by remember { mutableIntStateOf(prefs.getInt("completed_runs", 0)) }
     var totalRunSeconds by remember { mutableLongStateOf(prefs.getLong("total_run_seconds", 0L)) }
@@ -490,6 +494,27 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 .putInt("total_checkpoints", totalCheckpoints).putInt("clean_runs", cleanRuns)
                 .putStringSet("achievements", achievementKeys).apply()
             persistRun()
+            // Upload the completed course when signed in. Guest data remains local otherwise.
+            if (cloudAccount != null) {
+                val runId = java.util.UUID.randomUUID().toString()
+                val runVisits = JSONArray().apply { visits.forEach { v -> put(JSONObject().put("point", v.point).put("source", v.source).put("at", v.at).put("penalty", v.penalty)) } }
+                val runPayload = JSONObject().put("visits", runVisits).put("point_count", pointCount)
+                    .put("checkpoint_order", JSONArray(checkpointOrder)).put("language", language)
+                val elapsedMs = (finishedAt - startedAt).coerceAtLeast(0L)
+                val penaltyMs = visits.sumOf { it.penalty }.toLong() * 60_000L
+                val unlocked = achievementKeys.toSet()
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            SupabaseRepository.uploadRun(activity, runId, elapsedMs, penaltyMs,
+                                visits.count { it.point.startsWith("CP") }, pointCount, "completed", runPayload, startedAt, finishedAt)
+                            SupabaseRepository.uploadAchievements(activity, unlocked)
+                        }
+                    } catch (e: Exception) {
+                        message = tr("Результат сохранён на устройстве. Облачная синхронизация не удалась: ${e.message}", "Result saved on device. Cloud sync failed: ${e.message}", "Ergebnis lokal gespeichert. Cloud-Synchronisierung fehlgeschlagen: ${e.message}")
+                    }
+                }
+            }
             activity.clearRunNotification()
             message = tr("Финиш! Результат сохранён.", "Finished! Result saved.", "Ziel! Ergebnis gespeichert.")
             return
@@ -582,6 +607,13 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             ModalDrawerSheet {
                 Text("SuperOrienteering", modifier = Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 HorizontalDivider()
+                NavigationDrawerItem(
+                    label = { Text(cloudAccount?.email ?: tr("Гость · Войти / создать аккаунт", "Guest · Sign in / create account", "Gast · Anmelden / Konto erstellen")) },
+                    icon = { Icon(Icons.Default.AccountCircle, null) },
+                    selected = false,
+                    onClick = { showAccount = true; scope.launch { drawerState.close() } },
+                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                )
                 val drawerItems = listOf(
                     "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
                     "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
@@ -1005,6 +1037,40 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
 
 
 
+    if (showAccount) {
+        AccountDialog(
+            context = activity,
+            currentAccount = cloudAccount,
+            onAccountChanged = { cloudAccount = it },
+            onDismiss = { showAccount = false },
+            onImportGuest = {
+                val summary = JSONObject()
+                    .put("completed_runs", completedRuns)
+                    .put("total_run_seconds", totalRunSeconds)
+                    .put("best_run_seconds", bestRunSeconds)
+                    .put("total_checkpoints", totalCheckpoints)
+                    .put("total_penalty_minutes", totalPenaltyMinutes)
+                    .put("clean_runs", cleanRuns)
+                    .put("achievements", JSONArray(achievementKeys.toList()))
+                val settings = JSONObject().put("language", language).put("theme", themeMode)
+                    .put("theme_style", themeStyle).put("point_count", pointCount)
+                    .put("checkpoint_order", JSONArray(checkpointOrder))
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            SupabaseRepository.importGuestSummary(activity, summary)
+                            SupabaseRepository.uploadAchievements(activity, achievementKeys)
+                            SupabaseRepository.uploadSettings(activity, settings)
+                        }
+                        message = tr("Гостевая статистика перенесена в аккаунт.", "Guest statistics transferred to your account.", "Gaststatistik wurde ins Konto übertragen.")
+                    } catch (e: Exception) {
+                        message = tr("Аккаунт создан, но перенос не завершён: ${e.message}", "Account is ready, but import failed: ${e.message}", "Konto erstellt, Import fehlgeschlagen: ${e.message}")
+                    }
+                }
+            }
+        )
+    }
+
     if (showOnboarding) {
         AlertDialog(
             onDismissRequest = { showOnboarding = false; prefs.edit().putBoolean("onboarding_done", true).apply(); if (!allAssigned && startedAt == 0L) showSetup = true },
@@ -1117,4 +1183,71 @@ private fun VisitRow(visit: Visit, language: String) {
             } else Icon(Icons.Default.CheckCircle, null, tint = Forest, modifier = Modifier.size(19.dp))
         }
     }
+}
+
+
+@Composable
+private fun AccountDialog(
+    context: Context,
+    currentAccount: SupabaseRepository.Account?,
+    onAccountChanged: (SupabaseRepository.Account?) -> Unit,
+    onDismiss: () -> Unit,
+    onImportGuest: () -> Unit
+) {
+    var isSignUp by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf(currentAccount?.email.orEmpty()) }
+    var password by remember { mutableStateOf("") }
+    var displayName by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (currentAccount != null) "Аккаунт SO" else if (isSignUp) "Создать аккаунт" else "Вход в SO") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (currentAccount != null) {
+                    Text("Выполнен вход: ${currentAccount.email}")
+                    Text("Гостевые достижения и общая статистика могут быть перенесены в аккаунт. Новые завершённые забеги будут отправляться в облако.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    if (isSignUp) OutlinedTextField(value = displayName, onValueChange = { displayName = it }, label = { Text("Имя участника") }, singleLine = true)
+                    OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Электронная почта") }, singleLine = true)
+                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Пароль (минимум 8 символов)") }, singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                    TextButton(onClick = { isSignUp = !isSignUp; info = "" }) { Text(if (isSignUp) "Уже есть аккаунт? Войти" else "Нет аккаунта? Зарегистрироваться") }
+                }
+                if (info.isNotBlank()) Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = {
+            if (currentAccount != null) {
+                TextButton(enabled = !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        withContext(Dispatchers.IO) { SupabaseRepository.signOut(context) }
+                        onAccountChanged(null); busy = false; info = "Вы вышли из аккаунта. Гостевые данные остались на устройстве."
+                    }
+                }) { Text("Выйти") }
+            } else {
+                TextButton(enabled = !busy && email.contains("@") && password.length >= 8, onClick = {
+                    busy = true; info = ""
+                    scope.launch {
+                        try {
+                            val result = withContext(Dispatchers.IO) {
+                                if (isSignUp) SupabaseRepository.signUp(context, email.trim(), password, displayName.trim())
+                                else SupabaseRepository.signIn(context, email.trim(), password)
+                            }
+                            val account = SupabaseRepository.currentAccount(context)
+                            onAccountChanged(account)
+                            info = result
+                            if (account != null) onImportGuest()
+                        } catch (e: Exception) { info = e.message ?: "Не удалось выполнить запрос" }
+                        busy = false
+                    }
+                }) { Text(if (isSignUp) "Создать" else "Войти") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Закрыть") } }
+    )
 }

@@ -1,0 +1,27 @@
+SuperOrienteering 2.3.0 — Supabase setup
+
+1) In Supabase SQL Editor, run supabase/migration_v2_3.sql once.
+   This adds profiles.legacy_stats and the RLS insert policy for user achievements,
+   and inserts the achievement IDs used by the Android app.
+
+2) The Android app uses the project's root URL and the public publishable key.
+   No service_role/secret key is included.
+
+3) In the app, open the navigation drawer and choose the account row.
+   Users can register with email/password or sign in. Email confirmation may be
+   required according to the Supabase Auth settings.
+
+4) After sign-in, the app uploads the existing aggregate guest statistics,
+   unlocked achievements, and current settings. New completed runs are uploaded
+   to public.runs. The app keeps its local data when signing out.
+
+Important limitation of the 2.2.1 data model:
+The old app stored aggregate counters and the current/latest run, not a complete
+archive of every historic run. Therefore the migration imports the old aggregate
+statistics as profiles.legacy_stats; it cannot recreate individual historic
+run records. New runs are stored individually from version 2.3.0 onward.
+
+Network errors do not delete local guest data. Failed uploads are not yet queued
+for automatic retry; retry by signing in again / completing another run after
+connectivity is restored. Review Supabase Auth email confirmation settings before
+public release.
