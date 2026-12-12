@@ -254,7 +254,7 @@ class MainActivity : ComponentActivity() {
         }
         // Also accept plain MIME/URI records containing UTF-8 text.
         return record.payload?.takeIf { it.isNotEmpty() }?.let {
-            String(it, Charsets.UTF_8).trim().trim('\\u0000')
+            String(it, Charsets.UTF_8).trim().trim { it.code == 0 }
         }
     }
 }
