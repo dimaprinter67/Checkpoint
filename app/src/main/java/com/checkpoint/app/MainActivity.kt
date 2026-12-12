@@ -3,11 +3,20 @@ package com.checkpoint.app
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.nfc.NfcAdapter
 import android.nfc.Tag
+import android.nfc.NdefRecord
 import android.nfc.tech.Ndef
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -41,6 +50,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -56,9 +66,38 @@ private val Canvas = Color(0xFFF4F7F4)
 
 data class Visit(val point: String, val source: String, val at: Long, val penalty: Int)
 
-class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
+class MainActivity : ComponentActivity() {
     private var onNfcRead: ((String) -> Unit)? = null
     private var nfcAdapter: NfcAdapter? = null
+    private var nfcPendingIntent: PendingIntent? = null
+    private var nfcIntentFilters: Array<IntentFilter>? = null
+    private var toneGenerator: ToneGenerator? = null
+
+    fun playFeedback(vibrate: Boolean, sound: Boolean) {
+        if (vibrate) {
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    getSystemService(VibratorManager::class.java).defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                }
+                if (vibrator.hasVibrator()) vibrator.vibrate(VibrationEffect.createOneShot(55, VibrationEffect.DEFAULT_AMPLITUDE))
+            } catch (_: Exception) { }
+        }
+        if (sound) {
+            try {
+                if (toneGenerator == null) toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 65)
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 100)
+            } catch (_: Exception) { }
+        }
+    }
+
+    override fun onDestroy() {
+        try { toneGenerator?.release() } catch (_: Exception) { }
+        toneGenerator = null
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,17 +107,32 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
+        val dispatchIntent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        nfcPendingIntent = PendingIntent.getActivity(this, 0, dispatchIntent, pendingFlags)
+        nfcIntentFilters = arrayOf(
+            IntentFilter(NfcAdapter.ACTION_NDEF_DISCOVERED),
+            IntentFilter(NfcAdapter.ACTION_TECH_DISCOVERED),
+            IntentFilter(NfcAdapter.ACTION_TAG_DISCOVERED)
+        )
         setContent {
             val themePref = getSharedPreferences("super_orienteer", Context.MODE_PRIVATE).getString("theme", "system") ?: "system"
             val useDark = themePref == "dark" || (themePref == "system" && (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+            val themeStyle = getSharedPreferences("super_orienteer", Context.MODE_PRIVATE).getString("theme_style", "forest") ?: "forest"
+            val accent = when (themeStyle) {
+                "ocean" -> Color(0xFF167D9A)
+                "violet" -> Color(0xFF7652A5)
+                "sunset" -> Color(0xFFB85D3B)
+                else -> Forest
+            }
             MaterialTheme(
                 colorScheme = if (useDark) darkColorScheme(
-                    primary = Color(0xFF75C99A), onPrimary = Color(0xFF092417),
+                    primary = when (themeStyle) { "ocean" -> Color(0xFF72CDE0); "violet" -> Color(0xFFC5A6F0); "sunset" -> Color(0xFFFFB18D); else -> Color(0xFF75C99A) }, onPrimary = Color(0xFF092417),
                     secondary = Color(0xFF9BCDAE), background = Color(0xFF101A14),
                     surface = Color(0xFF1B2921), surfaceVariant = Color(0xFF293A30),
                     onSurface = Color(0xFFE7F0E9), error = Color(0xFFFFB4AB)
                 ) else lightColorScheme(
-                    primary = Forest, onPrimary = Color.White, secondary = Color(0xFF6D9D7F),
+                    primary = accent, onPrimary = Color.White, secondary = accent.copy(alpha = 0.72f),
                     background = Canvas, surface = Color.White, surfaceVariant = Color(0xFFEAF0EA),
                     error = Color(0xFFB3261E)
                 ),
@@ -89,6 +143,8 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
                 )
             ) { SuperOrienteerScreen(this) { onNfcRead = it } }
         }
+        // Handle a tag if Android delivered it through foreground dispatch on launch.
+        intent?.let(::handleNfcIntent)
     }
 
     private fun createNotificationChannel() {
@@ -98,9 +154,14 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
         }
     }
 
-    fun updateRunNotification(elapsed: Long, collected: Int, total: Int, penalty: Int) {
-        val text = "Время ${formatTime(elapsed + penalty * 60L)} • КП $collected/$total • Штраф +$penalty мин"
+    fun updateRunNotification(elapsed: Long, collected: Int, total: Int, penalty: Int, next: Int?) {
+        val nextText = next?.let { " • Следующий КП $it" } ?: " • Можно финишировать"
+        val text = "Время ${formatTime(elapsed + penalty * 60L)} • КП $collected/$total$nextText • Штраф +$penalty мин"
+        val openIntent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val openFlags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        val openPendingIntent = PendingIntent.getActivity(this, 42, openIntent, openFlags)
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentIntent(openPendingIntent)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentTitle("SuperOrienteering — прохождение")
             .setContentText(text)
@@ -116,31 +177,85 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
     override fun onResume() {
         super.onResume()
-        nfcAdapter?.enableReaderMode(
-            this, this,
-            NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
-                NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V,
-            Bundle()
-        )
+        val adapter = nfcAdapter ?: return
+        if (!adapter.isEnabled) return
+        try {
+            // Foreground dispatch routes scanned tags directly back to this activity
+            // instead of letting Android show its generic "tag scanned" notification.
+            val pending = nfcPendingIntent ?: return
+            adapter.enableForegroundDispatch(this, pending, nfcIntentFilters, null)
+        } catch (_: Exception) {
+            // NFC may be unavailable temporarily; the UI remains usable with QR scanning.
+        }
     }
 
     override fun onPause() {
-        nfcAdapter?.disableReaderMode(this)
+        try { nfcAdapter?.disableForegroundDispatch(this) } catch (_: Exception) { }
         super.onPause()
     }
 
-    override fun onTagDiscovered(tag: Tag) {
-        val value = try {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNfcIntent(intent)
+    }
+
+    private fun handleNfcIntent(intent: Intent?) {
+        if (intent == null) return
+        val tag: Tag? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
+        }
+        if (tag != null) dispatchTag(tag)
+    }
+
+    private fun dispatchTag(tag: Tag) {
+        val value = readNfcValue(tag)
+        runOnUiThread {
+            onNfcRead?.invoke(value)
+        }
+    }
+
+    private fun readNfcValue(tag: Tag): String {
+        try {
             val ndef = Ndef.get(tag)
             if (ndef != null) {
-                ndef.connect()
-                val payload = ndef.ndefMessage?.records?.firstOrNull()?.payload
-                ndef.close()
-                payload?.let { String(it, Charsets.UTF_8).trim().trim('\u0000') }
-            } else null
-        } catch (_: Exception) { null }
-        val id = value?.takeIf { it.isNotBlank() } ?: tag.id.joinToString("") { "%02X".format(it) }
-        runOnUiThread { onNfcRead?.invoke(id) }
+                try {
+                    ndef.connect()
+                    val records = ndef.ndefMessage?.records.orEmpty()
+                    for (record in records) {
+                        val decoded = decodeNdefRecord(record)
+                        if (!decoded.isNullOrBlank()) return decoded.trim()
+                    }
+                } finally {
+                    try { ndef.close() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+
+        // UID is a stable fallback for tags that do not contain an NDEF text record.
+        return tag.id.joinToString("") { "%02X".format(it) }
+    }
+
+    private fun decodeNdefRecord(record: NdefRecord): String? {
+        if (record.tnf == NdefRecord.TNF_WELL_KNOWN &&
+            record.type.contentEquals(NdefRecord.RTD_TEXT)) {
+            val payload = record.payload
+            if (payload.isEmpty()) return null
+            val status = payload[0].toInt() and 0xFF
+            val languageLength = status and 0x3F
+            val isUtf16 = (status and 0x80) != 0
+            val charset = if (isUtf16) Charsets.UTF_16 else Charsets.UTF_8
+            val textStart = 1 + languageLength
+            if (textStart > payload.size) return null
+            return String(payload, textStart, payload.size - textStart, charset)
+        }
+        // Also accept plain MIME/URI records containing UTF-8 text.
+        return record.payload?.takeIf { it.isNotEmpty() }?.let {
+            String(it, Charsets.UTF_8).trim().trim('\\u0000')
+        }
     }
 }
 
@@ -232,6 +347,11 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var mapUri by remember { mutableStateOf(prefs.getString("map_uri", null)) }
     var pointCount by remember { mutableIntStateOf(prefs.getInt("point_count", 8).coerceIn(1, 50)) }
     var pointCountInput by remember { mutableStateOf(pointCount.toString()) }
+    var checkpointOrder by remember {
+        mutableStateOf(prefs.getString("checkpoint_order", "").orEmpty().split(",").mapNotNull { it.toIntOrNull() }.filter { it in 1..pointCount }.distinct().let { saved ->
+            (saved + (1..pointCount).filterNot { it in saved }).toList()
+        })
+    }
     var codes by remember {
         mutableStateOf(prefs.getString("codes", "").orEmpty().split("|").filter { it.contains("=") }
             .associate { it.substringBefore("=") to it.substringAfter("=") })
@@ -252,9 +372,19 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var actionButton by remember { mutableStateOf(prefs.getString("timer_action", "stats") ?: "stats") }
     var themeMode by remember { mutableStateOf(prefs.getString("theme", "system") ?: "system") }
     var selectedTab by remember { mutableStateOf("home") }
-    var showSettings by remember { mutableStateOf(false) }
-    var showStats by remember { mutableStateOf(false) }
-    var showAchievements by remember { mutableStateOf(false) }
+    var penaltyMode by remember { mutableStateOf(prefs.getString("penalty_mode", "time") ?: "time") }
+    var fixedPenaltyMinutes by remember { mutableIntStateOf(prefs.getInt("fixed_penalty_minutes", 5).coerceIn(0, 180)) }
+    var requireStartButton by remember { mutableStateOf(prefs.getBoolean("require_start_button", true)) }
+    var startReady by remember { mutableStateOf(false) }
+    var disqualified by remember { mutableStateOf(prefs.getBoolean("run_disqualified", false)) }
+    var keepScreenOn by remember { mutableStateOf(prefs.getBoolean("keep_screen_on", true)) }
+    var vibrationEnabled by remember { mutableStateOf(prefs.getBoolean("vibration_enabled", true)) }
+    var soundEnabled by remember { mutableStateOf(prefs.getBoolean("sound_enabled", true)) }
+    var confirmReset by remember { mutableStateOf(prefs.getBoolean("confirm_reset", true)) }
+    var drawerGesture by remember { mutableStateOf(prefs.getString("drawer_open", "button") ?: "button") }
+    var themeStyle by remember { mutableStateOf(prefs.getString("theme_style", "forest") ?: "forest") }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
     var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
     var achievementKeys by remember { mutableStateOf(prefs.getStringSet("achievements", emptySet())?.toSet() ?: emptySet()) }
     var completedRuns by remember { mutableIntStateOf(prefs.getInt("completed_runs", 0)) }
@@ -268,6 +398,11 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         prefs.edit().putString("lang", language).putString("map_uri", mapUri)
             .putInt("point_count", pointCount).putInt("penalty_per_mistake", penaltyPerMistake)
             .putString("timer_action", actionButton).putString("theme", themeMode)
+            .putString("penalty_mode", penaltyMode).putInt("fixed_penalty_minutes", fixedPenaltyMinutes)
+            .putBoolean("require_start_button", requireStartButton).putBoolean("keep_screen_on", keepScreenOn)
+            .putBoolean("vibration_enabled", vibrationEnabled).putBoolean("sound_enabled", soundEnabled)
+            .putBoolean("confirm_reset", confirmReset).putString("drawer_open", drawerGesture)
+            .putString("theme_style", themeStyle).putString("checkpoint_order", checkpointOrder.joinToString(","))
             .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
     }
     fun persistRun() {
@@ -291,6 +426,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             return
         }
         codes = codes + (key to code)
+        activity.playFeedback(vibrationEnabled, soundEnabled)
         val nextUnassigned = routeKeys(pointCount).firstOrNull { codes[it].isNullOrBlank() }
         assignKey = nextUnassigned
         persistSettings()
@@ -300,7 +436,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     }
 
     fun processCode(raw: String, source: String) {
-        if (finished) { message = tr("Забег уже завершён. Сбросьте его для нового старта.", "This course is finished. Reset to start again.", "Der Lauf ist beendet. Zum Neustart zurücksetzen."); return }
+        if (finished || disqualified) { message = tr("Забег уже завершён. Сбросьте его для нового старта.", "This course is finished. Reset to start again.", "Der Lauf ist beendet. Zum Neustart zurücksetzen."); return }
         val code = raw.trim()
         if (code.isBlank()) { message = tr("Пустая метка", "Empty tag", "Leere Marke"); return }
         val key = codes.entries.firstOrNull { it.value.equals(code, true) }?.key
@@ -308,8 +444,10 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         if (visits.any { it.point == key }) { message = tr("${displayPoint(key, language)} уже отмечена", "${key} has already been recorded", "${key} wurde bereits erfasst"); return }
         if (startedAt == 0L && key != "START") { message = tr("Сначала отметьте СТАРТ", "Record START first", "Zuerst START markieren"); return }
         if (key == "START") {
+            if (requireStartButton && !startReady) { message = tr("Сначала нажмите «Начать забег»", "Press Start course first", "Drücke zuerst Lauf starten"); return }
             startedAt = System.currentTimeMillis()
             visits = visits + Visit("START", source, startedAt, 0)
+            activity.playFeedback(vibrationEnabled, soundEnabled)
             persistRun()
             message = tr("Старт зафиксирован. Удачного ориентирования!", "Start recorded. Have a great course!", "Start erfasst. Viel Erfolg!")
             return
@@ -322,6 +460,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             }
             finishedAt = System.currentTimeMillis()
             visits = visits + Visit("FINISH", source, finishedAt, 0)
+            activity.playFeedback(vibrationEnabled, soundEnabled)
             finished = true
             val runSeconds = ((finishedAt - startedAt) / 1000).coerceAtLeast(0)
             completedRuns += 1
@@ -339,6 +478,12 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             if (totalCheckpoints >= 100) newAchievements.add("explorer")
             if (clean) newAchievements.add("clean_run")
             if (pointCount >= 10) newAchievements.add("ten_points")
+            if (completedRuns >= 10) newAchievements.add("ten_courses")
+            if (totalCheckpoints >= 100) newAchievements.add("hundred_points")
+            if (cleanRuns >= 3) newAchievements.add("three_clean")
+            if (pointCount >= 20) newAchievements.add("long_course")
+            if (completedRuns >= 3) newAchievements.add("early_bird")
+            if (totalPenaltyMinutes >= 10) newAchievements.add("penalty_veteran")
             achievementKeys = newAchievements
             prefs.edit().putInt("completed_runs", completedRuns).putLong("total_run_seconds", totalRunSeconds)
                 .putLong("best_run_seconds", bestRunSeconds).putInt("total_penalty_minutes", totalPenaltyMinutes)
@@ -354,12 +499,23 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         val visitedNumbers = visits.mapNotNull { visit ->
             if (visit.point.startsWith("CP")) visit.point.removePrefix("CP").toIntOrNull() else null
         }.toSet()
-        val expected = (1..pointCount).firstOrNull { it !in visitedNumbers }
-        val penaltyMinutes = if (number == expected) 0 else penaltyPerMistake
+        val expected = checkpointOrder.firstOrNull { it !in visitedNumbers }
+        val wrongOrder = number != expected
+        if (wrongOrder && penaltyMode == "disqualify") {
+            disqualified = true
+            finished = true
+            prefs.edit().putBoolean("run_disqualified", true).apply()
+            message = tr("Дисквалификация: нарушен порядок КП.", "Disqualified: checkpoint order was violated.", "Disqualifiziert: falsche Kontrollpunktreihenfolge.")
+            persistRun()
+            activity.clearRunNotification()
+            return
+        }
+        val penaltyMinutes = if (!wrongOrder || penaltyMode == "warning") 0 else if (penaltyMode == "fixed") fixedPenaltyMinutes else penaltyPerMistake
         val timestamp = System.currentTimeMillis()
         visits = visits + Visit(key, source, timestamp, penaltyMinutes)
+        activity.playFeedback(vibrationEnabled, soundEnabled)
         persistRun()
-        message = if (penaltyMinutes > 0)
+        message = if (wrongOrder && penaltyMode == "warning") tr("Предупреждение: нарушен порядок КП.", "Warning: checkpoint order was violated.", "Warnung: falsche Kontrollpunktreihenfolge.") else if (penaltyMinutes > 0)
             tr("Неверный порядок КП. Добавлен штраф +$penaltyMinutes мин.", "Checkpoint out of order. +$penaltyMinutes minute penalty.", "Falsche Reihenfolge. +$penaltyMinutes Minuten Strafe.")
         else tr("${displayPoint(key, language)} отмечена", "${key} recorded", "${key} erfasst")
     }
@@ -367,13 +523,17 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     val latestNfcHandler by rememberUpdatedState(newValue = { value: String ->
         if (currentAssignKey != null) bindCode(value) else processCode(value, "NFC")
     })
-    LaunchedEffect(Unit) { setNfcListener { value -> latestNfcHandler(value) } }
+    SideEffect {
+        setNfcListener { value -> latestNfcHandler(value) }
+        if (keepScreenOn && startedAt > 0L && !finished) activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
     LaunchedEffect(startedAt, finished, visits, pointCount) {
         while (true) {
             now = System.currentTimeMillis()
             if (startedAt > 0L && !finished) {
                 val elapsedSeconds = ((now - startedAt) / 1000).coerceAtLeast(0)
-                activity.updateRunNotification(elapsedSeconds, visits.count { it.point.startsWith("CP") }, pointCount, visits.sumOf { it.penalty })
+                activity.updateRunNotification(elapsedSeconds, visits.count { it.point.startsWith("CP") }, pointCount, visits.sumOf { it.penalty }, checkpointOrder.firstOrNull { n -> visits.none { it.point == "CP%02d".format(n) } })
             }
             delay(1000)
         }
@@ -404,7 +564,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     val totalTime = elapsed + penalty * 60L
     val collected = visits.count { it.point.startsWith("CP") }
     val allAssigned = routeKeys(pointCount).all { !codes[it].isNullOrBlank() }
-    val nextCheckpoint = (1..pointCount).firstOrNull { n -> visits.none { it.point == "CP%02d".format(n) } }
+    val nextCheckpoint = checkpointOrder.firstOrNull { n -> visits.none { it.point == "CP%02d".format(n) } }
 
     val skillScore = (completedRuns * 8 + totalCheckpoints * 2 + cleanRuns * 5 + achievementKeys.size * 3).coerceIn(0, 100)
     val skillRank = when {
@@ -415,18 +575,41 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         else -> tr("Турист, который ищет старт 🚶", "Hiker still looking for START 🚶", "Wanderer sucht noch den START 🚶")
     }
 
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = drawerGesture == "swipe",
+        drawerContent = {
+            ModalDrawerSheet {
+                Text("SuperOrienteering", modifier = Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                HorizontalDivider()
+                val drawerItems = listOf(
+                    "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
+                    "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
+                    "map" to (Icons.Default.Map to tr("Карта", "Map", "Karte")),
+                    "stats" to (Icons.Default.Insights to tr("Статистика", "Statistics", "Statistik")),
+                    "achievements" to (Icons.Default.EmojiEvents to tr("Достижения", "Achievements", "Erfolge")),
+                    "settings" to (Icons.Default.Settings to tr("Настройки", "Settings", "Einstellungen"))
+                )
+                drawerItems.forEach { (tab, pair) ->
+                    NavigationDrawerItem(
+                        label = { Text(pair.second) }, icon = { Icon(pair.first, null) },
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab; showSetup = false; scope.launch { drawerState.close() } },
+                        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                    )
+                }
+            }
+        }
+    ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(selected = selectedTab == "home", onClick = { selectedTab = "home" }, icon = { Icon(Icons.Default.Home, null) }, label = { Text(tr("Забег", "Course", "Lauf")) })
-                NavigationBarItem(selected = selectedTab == "stats", onClick = { selectedTab = "stats" }, icon = { Icon(Icons.Default.Insights, null) }, label = { Text(tr("Статистика", "Stats", "Statistik")) })
-                NavigationBarItem(selected = selectedTab == "achievements", onClick = { selectedTab = "achievements" }, icon = { Icon(Icons.Default.EmojiEvents, null) }, label = { Text(tr("Награды", "Awards", "Erfolge")) })
-                NavigationBarItem(selected = false, onClick = { showSettings = true }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text(tr("Настройки", "Settings", "Einstellungen")) })
-            }
-        },
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (drawerGesture == "button") IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                        Icon(Icons.Default.Menu, contentDescription = tr("Открыть меню", "Open menu", "Menü öffnen"))
+                    } else Spacer(Modifier.width(8.dp))
+                },
                 title = {
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text("SuperOrienteering", fontWeight = FontWeight.Bold)
@@ -480,10 +663,10 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { showSetup = true }, enabled = startedAt == 0L, colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = ForestDark), modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Route, null); Spacer(Modifier.width(6.dp)); Text(tr("Маршрут", "Course", "Strecke"))
+                            OutlinedButton(onClick = { selectedTab = "route" }, enabled = startedAt == 0L, contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.55f))) {
+                                Icon(Icons.Default.Route, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text(tr("Маршрут", "Course", "Strecke"), style = MaterialTheme.typography.labelLarge)
                             }
-                            OutlinedButton(onClick = { showResetConfirm = true }, border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.55f)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)) {
+                            OutlinedButton(onClick = { if (confirmReset) showResetConfirm = true else { startedAt = 0L; finishedAt = 0L; visits = emptyList(); finished = false; disqualified = false; startReady = false; prefs.edit().putBoolean("run_disqualified", false).apply(); persistRun(); activity.clearRunNotification(); message = tr("Готово к новому забегу", "Ready for a new course", "Bereit für einen neuen Lauf") } }, border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.55f)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)) {
                                 Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(4.dp)); Text(tr("Сброс", "Reset", "Reset"))
                             }
                         }
@@ -495,7 +678,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     StatTile(tr("КП пройдено", "CHECKPOINTS", "KONTROLLPUNKTE"), "$collected/$pointCount", Icons.Default.Flag, Modifier.weight(1f))
                     StatTile(tr("Осталось", "REMAINING", "ÜBRIG"), "${(pointCount - collected).coerceAtLeast(0)}", Icons.Default.Tour, Modifier.weight(1f))
-                    StatTile(tr("Статус", "STATUS", "STATUS"), if (finished) tr("Финиш", "Done", "Fertig") else if (startedAt > 0L) tr("В пути", "Running", "Läuft") else tr("Готов", "Ready", "Bereit"), Icons.Default.Timeline, Modifier.weight(1f))
+                    StatTile(tr("Статус", "STATUS", "STATUS"), if (disqualified) tr("Снят", "Disqualified", "Disqualifiziert") else if (finished) tr("Финиш", "Done", "Fertig") else if (startedAt > 0L) tr("В пути", "Running", "Läuft") else tr("Готов", "Ready", "Bereit"), Icons.Default.Timeline, Modifier.weight(1f))
                 }
             }
 
@@ -507,6 +690,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                                 Text(tr("Отметка контрольного пункта", "Record a checkpoint", "Kontrollpunkt erfassen"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 Text(
                                     when {
+                                        disqualified -> tr("Дисквалификация", "Disqualified", "Disqualifiziert")
                                         finished -> tr("Забег завершён", "Course completed", "Lauf beendet")
                                         startedAt == 0L -> tr("Сначала отметьте старт", "Record START to begin", "Zuerst START erfassen")
                                         nextCheckpoint != null -> tr("Следующий по порядку: КП $nextCheckpoint", "Next in order: CP $nextCheckpoint", "Als Nächstes: KP $nextCheckpoint")
@@ -516,7 +700,12 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                             }
                             Icon(Icons.Default.Nfc, contentDescription = null, tint = Forest, modifier = Modifier.size(28.dp))
                         }
-                        Button(onClick = scanner, enabled = !finished && (assignKey != null || allAssigned), modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp)) {
+                        if (assignKey == null && allAssigned && startedAt == 0L && requireStartButton) {
+                            Button(onClick = { startReady = true; message = tr("Готово! Теперь отметь метку СТАРТ.", "Ready! Now scan the START tag.", "Bereit! Scanne jetzt START.") }, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(15.dp)) {
+                                Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text(tr("Начать забег", "Start course", "Lauf starten"), fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Button(onClick = scanner, enabled = !finished && !disqualified && (assignKey != null || (allAssigned && (!requireStartButton || startReady || startedAt > 0L))), modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp)) {
                             Icon(Icons.Default.QrCodeScanner, null); Spacer(Modifier.width(10.dp))
                             Text(if (assignKey != null) tr("Сканировать метку для ${displayPoint(assignKey!!, language)}", "Scan tag for ${assignKey!!}", "Marke scannen für ${assignKey!!}") else tr("СКАНИРОВАТЬ QR-МЕТКУ", "SCAN QR CODE", "QR-CODE SCANNEN"), fontWeight = FontWeight.Bold)
                         }
@@ -580,6 +769,94 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 }
             }
         }
+        } else if (selectedTab == "settings") {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                item { Text(tr("Настройки", "Settings", "Einstellungen"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
+                item {
+                    SettingsSection(tr("Язык интерфейса", "App language", "App-Sprache")) {
+                        val languages = listOf("ru" to "Русский", "en" to "English", "de" to "Deutsch", "es" to "Español", "fr" to "Français", "it" to "Italiano", "nl" to "Nederlands", "pl" to "Polski", "pt" to "Português")
+                        languages.chunked(3).forEach { group -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { group.forEach { (code,label) -> FilterChip(selected = language == code, onClick = { language = code; persistSettings() }, label = { Text(label) }) } } }
+                    }
+                }
+                item {
+                    SettingsSection(tr("Оформление", "Appearance", "Darstellung")) {
+                        listOf("system" to tr("Системная", "System", "System"), "light" to tr("Светлая", "Light", "Hell"), "dark" to tr("Тёмная", "Dark", "Dunkel")).forEach { (key,label) ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { themeMode = key; persistSettings(); activity.recreate() }) { RadioButton(selected = themeMode == key, onClick = { themeMode = key; persistSettings(); activity.recreate() }); Text(label) }
+                        }
+                        Text(tr("Цветовой стиль", "Color style", "Farbstil"), fontWeight = FontWeight.SemiBold)
+                        listOf("forest" to tr("Лесной", "Forest", "Wald"), "ocean" to tr("Океан", "Ocean", "Ozean"), "violet" to tr("Фиолетовый", "Violet", "Violett"), "sunset" to tr("Закат", "Sunset", "Sonnenuntergang")).forEach { (key,label) ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { themeStyle = key; persistSettings(); activity.recreate() }) { RadioButton(selected = themeStyle == key, onClick = { themeStyle = key; persistSettings(); activity.recreate() }); Text(label) }
+                        }
+                    }
+                }
+                item {
+                    SettingsSection(tr("Штрафы", "Penalties", "Strafen")) {
+                        listOf("time" to tr("Добавлять минуты за ошибку", "Add minutes per mistake", "Minuten pro Fehler"), "fixed" to tr("Фиксированный штраф", "Fixed penalty", "Feste Strafe"), "warning" to tr("Только предупреждение", "Warning only", "Nur Warnung"), "disqualify" to tr("Снимать с дистанции", "Disqualify from course", "Disqualifizieren")).forEach { (key,label) ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { penaltyMode = key; persistSettings() }) { RadioButton(selected = penaltyMode == key, onClick = { penaltyMode = key; persistSettings() }); Text(label) }
+                        }
+                        if (penaltyMode == "time") PenaltyStepper(tr("Минут за ошибку", "Minutes per mistake", "Minuten pro Fehler"), penaltyPerMistake, { penaltyPerMistake = (penaltyPerMistake - 1).coerceAtLeast(0); persistSettings() }, { penaltyPerMistake = (penaltyPerMistake + 1).coerceAtMost(60); persistSettings() })
+                        if (penaltyMode == "fixed") PenaltyStepper(tr("Фиксированный штраф, минут", "Fixed penalty, minutes", "Feste Strafe, Minuten"), fixedPenaltyMinutes, { fixedPenaltyMinutes = (fixedPenaltyMinutes - 1).coerceAtLeast(0); persistSettings() }, { fixedPenaltyMinutes = (fixedPenaltyMinutes + 1).coerceAtMost(180); persistSettings() })
+                        Text(tr("При дисквалификации текущий забег завершается без зачёта результата. Для следующей попытки потребуется сброс.", "Disqualification ends the current run without a valid result. Reset to try again.", "Eine Disqualifikation beendet den Lauf ohne Wertung."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                item {
+                    SettingsSection(tr("Правила забега", "Course behavior", "Laufverhalten")) {
+                        SettingSwitch(tr("Показывать кнопку «Начать забег» после назначения меток", "Show Start button after assigning tags", "Start-Schaltfläche nach Zuweisung anzeigen"), requireStartButton) { requireStartButton = it; persistSettings() }
+                        SettingSwitch(tr("Не выключать экран во время забега", "Keep screen on during a run", "Bildschirm während des Laufs eingeschaltet lassen"), keepScreenOn) { keepScreenOn = it; persistSettings() }
+                        SettingSwitch(tr("Подтверждать сброс забега", "Confirm run reset", "Zurücksetzen bestätigen"), confirmReset) { confirmReset = it; persistSettings() }
+                    }
+                }
+                item {
+                    SettingsSection(tr("Звуки и уведомления", "Sounds and notifications", "Töne und Benachrichtigungen")) {
+                        SettingSwitch(tr("Звуковые сигналы", "Sound effects", "Töne"), soundEnabled) { soundEnabled = it; persistSettings() }
+                        SettingSwitch(tr("Вибрация", "Vibration", "Vibration"), vibrationEnabled) { vibrationEnabled = it; persistSettings() }
+                    }
+                }
+                item {
+                    SettingsSection(tr("Навигация", "Navigation", "Navigation")) {
+                        Text(tr("Способ открытия бокового меню", "Open side menu using", "Seitenmenü öffnen mit"), fontWeight = FontWeight.SemiBold)
+                        listOf("button" to tr("Кнопка вверху", "Top button", "Schaltfläche oben"), "swipe" to tr("Жест с края экрана", "Swipe from screen edge", "Wischgeste vom Rand")).forEach { (key,label) -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { drawerGesture = key; persistSettings() }) { RadioButton(selected = drawerGesture == key, onClick = { drawerGesture = key; persistSettings() }); Text(label) } }
+                        Text(tr("Действие круглой кнопки рядом с таймером", "Timer shortcut action", "Aktion der Timer-Taste"), fontWeight = FontWeight.SemiBold)
+                        listOf("stats" to tr("Статистика", "Statistics", "Statistik"), "achievements" to tr("Достижения", "Achievements", "Erfolge"), "map" to tr("Карта", "Map", "Karte"), "help" to tr("Обучение", "Tutorial", "Anleitung")).forEach { (key,label) -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { actionButton = key; persistSettings() }) { RadioButton(selected = actionButton == key, onClick = { actionButton = key; persistSettings() }); Text(label) } }
+                    }
+                }
+            }
+        } else if (selectedTab == "route") {
+            LazyColumn(modifier = Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { Text(tr("Маршрут", "Course", "Strecke"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
+                item { Text(tr("Измени количество КП, назначь метки и переставляй пункты стрелками.", "Change checkpoint count, assign tags and reorder points with the arrows.", "Ändere die Anzahl, weise Tags zu und ordne Punkte mit den Pfeilen neu."), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                item { Button(onClick = { showSetup = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Edit, null); Spacer(Modifier.width(8.dp)); Text(tr("Редактировать маршрут и метки", "Edit course and tags", "Strecke und Tags bearbeiten")) } }
+                item { StatLine(tr("Количество КП", "Checkpoints", "Kontrollpunkte"), pointCount.toString()) }
+                item { StatLine(tr("Назначено меток", "Assigned tags", "Zugewiesene Tags"), "${routeKeys(pointCount).count { !codes[it].isNullOrBlank() }}/${pointCount + 2}") }
+                items(checkpointOrder, key = { it }) { number ->
+                    Card(shape = RoundedCornerShape(14.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("$number", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                            Text(displayPoint("CP%02d".format(number), language), modifier = Modifier.weight(1f).padding(start = 12.dp), fontWeight = FontWeight.SemiBold)
+                            IconButton(onClick = {
+                                val index = checkpointOrder.indexOf(number)
+                                if (index > 0) { val mutable = checkpointOrder.toMutableList(); mutable.removeAt(index); mutable.add(index - 1, number); checkpointOrder = mutable; persistSettings() }
+                            }, enabled = checkpointOrder.indexOf(number) > 0) { Icon(Icons.Default.KeyboardArrowUp, contentDescription = tr("Выше", "Move up", "Nach oben")) }
+                            IconButton(onClick = {
+                                val index = checkpointOrder.indexOf(number)
+                                if (index < checkpointOrder.lastIndex) { val mutable = checkpointOrder.toMutableList(); mutable.removeAt(index); mutable.add(index + 1, number); checkpointOrder = mutable; persistSettings() }
+                            }, enabled = checkpointOrder.indexOf(number) < checkpointOrder.lastIndex) { Icon(Icons.Default.KeyboardArrowDown, contentDescription = tr("Ниже", "Move down", "Nach unten")) }
+                        }
+                    }
+                }
+                item { Text(tr("Порядок здесь влияет на проверку последовательности КП во время забега.", "This order controls checkpoint sequence validation during a run.", "Diese Reihenfolge bestimmt die Kontrollpunktprüfung während des Laufs."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
+        } else if (selectedTab == "map") {
+            LazyColumn(modifier = Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item { Text(tr("Карта", "Map", "Karte"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
+                item { Button(onClick = { picker.launch(arrayOf("image/*")) }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.FileOpen, null); Spacer(Modifier.width(8.dp)); Text(tr("Выбрать файл карты", "Choose map file", "Kartendatei auswählen")) } }
+                if (mapUri != null) item { AsyncImage(model = mapUri, contentDescription = tr("Карта", "Map", "Karte"), modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 600.dp).clip(RoundedCornerShape(18.dp)).clickable { showMap = true }) }
+                else item { Text(tr("Карта ещё не добавлена.", "No map added yet.", "Noch keine Karte hinzugefügt."), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                item { Text(tr("Редактор точек на карте пока не реализован; сейчас можно загрузить и просматривать карту.", "Map point editing is not implemented yet; you can currently load and view a map.", "Die Bearbeitung von Kartenpunkten ist noch nicht verfügbar; du kannst die Karte laden und ansehen."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
         } else if (selectedTab == "stats") {
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding),
@@ -604,7 +881,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 item { StatLine(tr("Среднее время на трассу", "Average course time", "Durchschnittszeit"), if (completedRuns > 0) formatTime(totalRunSeconds / completedRuns) else "—") }
                 item { StatLine(tr("Лучшее время", "Best time", "Bestzeit"), if (bestRunSeconds > 0) formatTime(bestRunSeconds) else "—") }
                 item { StatLine(tr("Всего штрафных минут", "Total penalty minutes", "Gesamte Strafminuten"), totalPenaltyMinutes.toString()) }
-                item { StatLine(tr("Достижения", "Achievements", "Erfolge"), "${achievementKeys.size}/6") }
+                item { StatLine(tr("Достижения", "Achievements", "Erfolge"), "${achievementKeys.size}/12") }
                 item {
                     Text(tr("Шкала шуточная — это не спортивный рейтинг. Баллы начисляются за завершённые трассы, пройденные КП, чистые прохождения и достижения.", "This playful score is not an official ranking. Points come from completed courses, checkpoints, clean runs and achievements.", "Diese Spaßwertung ist kein offizielles Ranking."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -617,21 +894,28 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             ) {
                 item { Text(tr("Твои достижения", "Your achievements", "Deine Erfolge"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold) }
                 val all = listOf(
-                    "first_finish" to tr("Первый финиш", "First finish", "Erstes Ziel"),
-                    "five_courses" to tr("Пять трасс", "Five courses", "Fünf Strecken"),
-                    "fifty_points" to tr("Полсотни КП", "Fifty checkpoints", "Fünfzig Kontrollpunkte"),
-                    "clean_run" to tr("Без штрафов", "No penalties", "Ohne Strafe"),
-                    "ten_points" to tr("Длинная дистанция", "Long course", "Lange Strecke"),
-                    "explorer" to tr("Исследователь", "Explorer", "Entdecker")
+                    Triple("first_finish", tr("Первый финиш", "First finish", "Erstes Ziel"), tr("Заверши первую трассу. +3 к шкале.", "Complete your first course. +5 score.", "Schließe deine erste Strecke ab. +5 Punkte.")),
+                    Triple("five_courses", tr("Пять трасс", "Five courses", "Fünf Strecken"), tr("Заверши 5 трасс. +3 к шкале.", "Complete 5 courses. +8 score.", "Schließe 5 Strecken ab. +8 Punkte.")),
+                    Triple("fifty_points", tr("Полсотни КП", "Fifty checkpoints", "Fünfzig Kontrollpunkte"), tr("Отметь 50 КП. +3 к шкале.", "Record 50 checkpoints. +5 score.", "Erfasse 50 Kontrollpunkte. +5 Punkte.")),
+                    Triple("clean_run", tr("Без штрафов", "No penalties", "Ohne Strafe"), tr("Заверши трассу без штрафов. +7 к шкале.", "Finish a course without penalties. +7 score.", "Schließe eine Strecke ohne Strafen ab. +7 Punkte.")),
+                    Triple("ten_points", tr("Длинная дистанция", "Long course", "Lange Strecke"), tr("Пройди трассу с 10+ КП. +3 к шкале.", "Complete a course with 10+ checkpoints. +5 score.", "Schließe eine Strecke mit 10+ Punkten ab. +5 Punkte.")),
+                    Triple("explorer", tr("Исследователь", "Explorer", "Entdecker"), tr("Отметь 100 КП суммарно. +3 к шкале.", "Record 100 checkpoints total. +10 score.", "Erfasse insgesamt 100 Kontrollpunkte. +10 Punkte.")),
+                    Triple("ten_courses", tr("Постоянство", "Regular", "Regelmäßig"), tr("Заверши 10 трасс. +3 к шкале.", "Complete 10 courses. +3 score.", "Schließe 10 Strecken ab. +3 Punkte.")),
+                    Triple("hundred_points", tr("Сотня КП", "Century", "Hundert"), tr("Отметь 100 КП. +3 к шкале.", "Record 100 checkpoints. +3 score.", "Erfasse 100 Kontrollpunkte. +3 Punkte.")),
+                    Triple("three_clean", tr("Безупречная серия", "Clean streak", "Saubere Serie"), tr("Заверши 3 трассы без штрафов. +3 к шкале.", "Finish 3 courses without penalties. +3 score.", "Schließe 3 Strecken ohne Strafen ab. +3 Punkte.")),
+                    Triple("long_course", tr("Марафонец", "Marathoner", "Marathonläufer"), tr("Пройди трассу с 20+ КП. +3 к шкале.", "Complete a course with 20+ checkpoints. +3 score.", "Schließe eine Strecke mit 20+ Punkten ab. +3 Punkte.")),
+                    Triple("early_bird", tr("На старте", "Ready to go", "Startklar"), tr("Заверши 3 трассы. +3 к шкале.", "Complete 3 courses. +3 score.", "Schließe 3 Strecken ab. +3 Punkte.")),
+                    Triple("penalty_veteran", tr("Штрафной эксперт", "Penalty expert", "Strafexperte"), tr("Получи суммарно 10 штрафных минут. +3 к шкале.", "Accumulate 10 penalty minutes. +3 score.", "Sammle 10 Strafminuten. +3 Punkte."))
                 )
-                items(all, key = { it.first }) { (key, title) ->
+                items(all, key = { it.first }) { (key, title, description) ->
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                         Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(if (achievementKeys.contains(key)) Icons.Default.EmojiEvents else Icons.Default.Lock, null, tint = if (achievementKeys.contains(key)) Forest else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(28.dp))
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(title, fontWeight = FontWeight.SemiBold)
-                                Text(if (achievementKeys.contains(key)) tr("Получено", "Unlocked", "Freigeschaltet") else tr("Пока не получено", "Not unlocked yet", "Noch nicht freigeschaltet"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(if (achievementKeys.contains(key)) tr("Получено ✓", "Unlocked ✓", "Freigeschaltet ✓") else tr("Пока не получено", "Not unlocked yet", "Noch nicht freigeschaltet"), style = MaterialTheme.typography.labelSmall, color = if (achievementKeys.contains(key)) Forest else MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -659,6 +943,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                             if (parsed != null && parsed in 1..50) {
                                 if (parsed < pointCount) codes = codes.filterKeys { it == "START" || it == "FINISH" || (it.startsWith("CP") && (it.removePrefix("CP").toIntOrNull() ?: 0) <= parsed) }
                                 pointCount = parsed
+                                checkpointOrder = (checkpointOrder.filter { it <= parsed } + (1..parsed).filterNot { it in checkpointOrder })
                                 persistSettings()
                             }
                         },
@@ -719,124 +1004,6 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     }
 
 
-    if (showSettings) {
-        AlertDialog(
-            onDismissRequest = { showSettings = false },
-            title = { Text(tr("Настройки", "Settings", "Einstellungen"), fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(tr("Язык интерфейса", "App language", "App-Sprache"), fontWeight = FontWeight.SemiBold)
-                    val languages = listOf("ru" to "Русский", "en" to "English", "de" to "Deutsch", "es" to "Español", "fr" to "Français", "it" to "Italiano", "nl" to "Nederlands", "pl" to "Polski", "pt" to "Português")
-                    languages.chunked(3).forEach { group ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            group.forEach { (code, label) ->
-                                FilterChip(selected = language == code, onClick = { language = code; persistSettings() }, label = { Text(label, maxLines = 1) })
-                            }
-                        }
-                    }
-                    HorizontalDivider()
-                    Text(tr("Штраф за ошибку", "Penalty per mistake", "Strafe pro Fehler"), fontWeight = FontWeight.SemiBold)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("$penaltyPerMistake ${tr("минут", "minutes", "Minuten")}", modifier = Modifier.weight(1f))
-                        IconButton(onClick = { penaltyPerMistake = (penaltyPerMistake - 1).coerceAtLeast(0); persistSettings() }) { Icon(Icons.Default.Remove, null) }
-                        IconButton(onClick = { penaltyPerMistake = (penaltyPerMistake + 1).coerceAtMost(60); persistSettings() }) { Icon(Icons.Default.Add, null) }
-                    }
-                    HorizontalDivider()
-                    Text(tr("Действие круглой кнопки рядом с таймером", "Action for the round timer button", "Aktion der runden Taste neben dem Timer"), fontWeight = FontWeight.SemiBold)
-                    val actions = listOf(
-                        "stats" to tr("Статистика", "Statistics", "Statistik"),
-                        "achievements" to tr("Достижения", "Achievements", "Erfolge"),
-                        "map" to tr("Открыть карту", "Open map", "Karte öffnen"),
-                        "help" to tr("Обучение", "Tutorial", "Anleitung")
-                    )
-                    actions.forEach { (key, label) ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { actionButton = key; persistSettings() }) {
-                            RadioButton(selected = actionButton == key, onClick = { actionButton = key; persistSettings() })
-                            Text(label)
-                        }
-                    }
-                    HorizontalDivider()
-                    Text(tr("Оформление", "Appearance", "Darstellung"), fontWeight = FontWeight.SemiBold)
-                    listOf("system" to tr("Как в системе", "System", "System"), "light" to tr("Светлая", "Light", "Hell"), "dark" to tr("Тёмная", "Dark", "Dunkel")).forEach { (key, label) ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable {
-                            themeMode = key
-                            persistSettings()
-                            activity.recreate()
-                        }) {
-                            RadioButton(selected = themeMode == key, onClick = {
-                                themeMode = key
-                                persistSettings()
-                                activity.recreate()
-                            })
-                            Text(label)
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showSettings = false }) { Text(tr("Готово", "Done", "Fertig")) } }
-        )
-    }
-
-    if (showStats) {
-        val score = (completedRuns * 8 + totalCheckpoints * 2 + cleanRuns * 5 + achievementKeys.size * 3).coerceIn(0, 100)
-        val rank = when {
-            score >= 90 -> tr("Легенда леса 🌲", "Forest legend 🌲", "Waldlegende 🌲")
-            score >= 70 -> tr("Повелитель компаса 🧭", "Compass master 🧭", "Kompass-Meister 🧭")
-            score >= 45 -> tr("Следопыт с опытом 🦊", "Experienced tracker 🦊", "Erfahrener Fährtenleser 🦊")
-            score >= 20 -> tr("Уверенный грибник 🍄", "Confident mushroom hunter 🍄", "Sicherer Pilzsammler 🍄")
-            else -> tr("Турист, который ищет старт 🚶", "Hiker still looking for START 🚶", "Wanderer sucht noch den START 🚶")
-        }
-        AlertDialog(
-            onDismissRequest = { showStats = false },
-            title = { Text(tr("Твоя статистика", "Your statistics", "Deine Statistik"), fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Text("$score / 100", style = MaterialTheme.typography.headlineLarge, color = Forest, fontWeight = FontWeight.Bold)
-                    LinearProgressIndicator(progress = { score / 100f }, modifier = Modifier.fillMaxWidth())
-                    Text(rank, fontWeight = FontWeight.Bold)
-                    HorizontalDivider()
-                    StatLine(tr("Завершено трасс", "Courses completed", "Abgeschlossene Strecken"), completedRuns.toString())
-                    StatLine(tr("Общее время на трассах", "Total time on courses", "Gesamtzeit auf Strecken"), formatTime(totalRunSeconds))
-                    StatLine(tr("Пройдено КП", "Checkpoints visited", "Kontrollpunkte besucht"), totalCheckpoints.toString())
-                    StatLine(tr("Безошибочных трасс", "Clean courses", "Fehlerfreie Strecken"), cleanRuns.toString())
-                    StatLine(tr("Получено достижений", "Achievements earned", "Erfolge erhalten"), "${achievementKeys.size}/6")
-                    Text(tr("Оценка шуточная: она растёт за завершённые трассы, КП, чистые прохождения и достижения.", "Just for fun: score grows with completed courses, checkpoints, clean runs and achievements.", "Nur zum Spaß: Punkte gibt es für abgeschlossene Strecken, Kontrollpunkte und Erfolge."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            confirmButton = { TextButton(onClick = { showStats = false }) { Text(tr("Закрыть", "Close", "Schließen")) } },
-            dismissButton = { TextButton(onClick = { showAchievements = true; showStats = false }) { Text(tr("Достижения", "Achievements", "Erfolge")) } }
-        )
-    }
-
-    if (showAchievements) {
-        val all = listOf(
-            "first_finish" to tr("Первый финиш", "First finish", "Erstes Ziel"),
-            "five_courses" to tr("Пять трасс", "Five courses", "Fünf Strecken"),
-            "fifty_points" to tr("Полсотни КП", "Fifty checkpoints", "Fünfzig Kontrollpunkte"),
-            "clean_run" to tr("Без штрафов", "No penalties", "Ohne Strafe"),
-            "ten_points" to tr("Длинная дистанция", "Long course", "Lange Strecke"),
-            "explorer" to tr("Исследователь", "Explorer", "Entdecker")
-        )
-        AlertDialog(
-            onDismissRequest = { showAchievements = false },
-            title = { Text(tr("Достижения", "Achievements", "Erfolge"), fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    all.forEach { (key, title) ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(if (achievementKeys.contains(key)) Icons.Default.EmojiEvents else Icons.Default.Lock, null, tint = if (achievementKeys.contains(key)) Forest else MaterialTheme.colorScheme.onSurfaceVariant)
-                            Spacer(Modifier.width(9.dp))
-                            Column {
-                                Text(title, fontWeight = FontWeight.SemiBold)
-                                Text(if (achievementKeys.contains(key)) tr("Получено", "Unlocked", "Freigeschaltet") else tr("Пока не получено", "Not unlocked yet", "Noch nicht freigeschaltet"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showAchievements = false }) { Text(tr("Закрыть", "Close", "Schließen")) } }
-        )
-    }
 
     if (showOnboarding) {
         AlertDialog(
@@ -862,7 +1029,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             title = { Text(tr("Начать новый забег?", "Start a new course?", "Neuen Lauf starten?")) },
             text = { Text(tr("Текущее время, штрафы и история отметок будут очищены. Назначенные метки маршрута сохранятся.", "Current time, penalties and record history will be cleared. Assigned course tags will remain.", "Zeit, Strafen und Verlauf werden gelöscht. Zugewiesene Streckenmarken bleiben erhalten.")) },
             confirmButton = { TextButton(onClick = {
-                startedAt = 0L; finishedAt = 0L; visits = emptyList(); finished = false; assignKey = null
+                startedAt = 0L; finishedAt = 0L; visits = emptyList(); finished = false; disqualified = false; startReady = false; prefs.edit().putBoolean("run_disqualified", false).apply(); assignKey = null
                 persistRun(); activity.clearRunNotification(); message = tr("Готово к новому забегу", "Ready for a new course", "Bereit für einen neuen Lauf")
                 showResetConfirm = false
             }) { Text(tr("Сбросить", "Reset", "Zurücksetzen"), color = MaterialTheme.colorScheme.error) } },
@@ -880,8 +1047,37 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             }
         }
     }
+    }
 }
 
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            content()
+        })
+    }
+}
+
+@Composable
+private fun SettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun PenaltyStepper(label: String, value: Int, onMinus: () -> Unit, onPlus: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, modifier = Modifier.weight(1f))
+        IconButton(onClick = onMinus) { Icon(Icons.Default.Remove, null) }
+        Text(value.toString(), fontWeight = FontWeight.Bold)
+        IconButton(onClick = onPlus) { Icon(Icons.Default.Add, null) }
+    }
+}
 
 @Composable
 private fun StatLine(label: String, value: String) {
