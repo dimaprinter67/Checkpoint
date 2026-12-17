@@ -26,6 +26,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -385,9 +387,10 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var soundEnabled by remember { mutableStateOf(prefs.getBoolean("sound_enabled", true)) }
     var confirmReset by remember { mutableStateOf(prefs.getBoolean("confirm_reset", true)) }
     var drawerGesture by remember { mutableStateOf(prefs.getString("drawer_open", "button") ?: "button") }
-    var drawerWidthDp by remember { mutableIntStateOf(prefs.getInt("drawer_width_dp", 304).coerceIn(240, 360)) }
+    var drawerWidthDp by remember { mutableIntStateOf(prefs.getInt("drawer_width_dp", 210).let { if (it > 240) 210 else it.coerceIn(180, 240) }) }
+    var drawerPosition by remember { mutableStateOf(prefs.getString("drawer_position", "left") ?: "left") }
+    var drawerOpen by remember { mutableStateOf(false) }
     var themeStyle by remember { mutableStateOf(prefs.getString("theme_style", "forest") ?: "forest") }
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
     var showAccount by remember { mutableStateOf(false) }
@@ -401,9 +404,9 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var cleanRuns by remember { mutableIntStateOf(prefs.getInt("clean_runs", 0)) }
 
     // SO navigation: Back closes the most local surface first, then returns to Home.
-    BackHandler(enabled = drawerState.isOpen || showSetup || showAccount || showMap || assignKey != null || selectedTab != "home") {
+    BackHandler(enabled = drawerOpen || showSetup || showAccount || showMap || assignKey != null || selectedTab != "home") {
         when {
-            drawerState.isOpen -> scope.launch { drawerState.close() }
+            drawerOpen -> drawerOpen = false
             showSetup -> showSetup = false
             showAccount -> showAccount = false
             showMap -> showMap = false
@@ -420,7 +423,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             .putBoolean("require_start_button", requireStartButton).putBoolean("keep_screen_on", keepScreenOn)
             .putBoolean("vibration_enabled", vibrationEnabled).putBoolean("sound_enabled", soundEnabled)
             .putBoolean("confirm_reset", confirmReset).putString("drawer_open", drawerGesture)
-            .putInt("drawer_width_dp", drawerWidthDp).putString("theme_style", themeStyle).putString("checkpoint_order", checkpointOrder.joinToString(","))
+            .putInt("drawer_width_dp", drawerWidthDp).putString("drawer_position", drawerPosition).putString("theme_style", themeStyle).putString("checkpoint_order", checkpointOrder.joinToString(","))
             .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
     }
     fun persistRun() {
@@ -614,50 +617,15 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         else -> tr("Турист, который ищет старт 🚶", "Hiker still looking for START 🚶", "Wanderer sucht noch den START 🚶")
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = drawerGesture == "swipe",
-        drawerContent = {
-            ModalDrawerSheet(
-                modifier = Modifier.width(drawerWidthDp.dp),
-                drawerShape = RoundedCornerShape(topEnd = 26.dp, bottomEnd = 26.dp)
-            ) {
-                Text("SuperOrienteering", modifier = Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                HorizontalDivider()
-                NavigationDrawerItem(
-                    label = { Text(cloudAccount?.email ?: tr("Гость · Войти / создать аккаунт", "Guest · Sign in / create account", "Gast · Anmelden / Konto erstellen")) },
-                    icon = { Icon(Icons.Default.AccountCircle, null) },
-                    selected = false,
-                    onClick = { showAccount = true; scope.launch { drawerState.close() } },
-                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-                )
-                val drawerItems = listOf(
-                    "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
-                    "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
-                    "map" to (Icons.Default.Map to tr("Карта", "Map", "Karte")),
-                    "stats" to (Icons.Default.Insights to tr("Статистика", "Statistics", "Statistik")),
-                    "achievements" to (Icons.Default.EmojiEvents to tr("Достижения", "Achievements", "Erfolge")),
-                    "settings" to (Icons.Default.Settings to tr("Настройки", "Settings", "Einstellungen"))
-                )
-                drawerItems.forEach { (tab, pair) ->
-                    NavigationDrawerItem(
-                        label = { Text(pair.second) }, icon = { Icon(pair.first, null) },
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab; showSetup = false; scope.launch { drawerState.close() } },
-                        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-                    )
-                }
-            }
-        }
-    ) {
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    if (drawerGesture == "button") IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                    IconButton(onClick = { drawerOpen = !drawerOpen }) {
                         Icon(Icons.Default.Menu, contentDescription = tr("Открыть меню", "Open menu", "Menü öffnen"))
-                    } else Spacer(Modifier.width(8.dp))
+                    }
                 },
                 title = {
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -866,10 +834,12 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 }
                 item {
                     SettingsSection(tr("Навигация", "Navigation", "Navigation")) {
-                        Text(tr("Ширина бокового меню: ${drawerWidthDp} dp", "Side menu width: ${drawerWidthDp} dp", "Seitenmenübreite: ${drawerWidthDp} dp"), fontWeight = FontWeight.SemiBold)
-                        Slider(value = drawerWidthDp.toFloat(), onValueChange = { drawerWidthDp = it.toInt() }, valueRange = 240f..360f, steps = 11, onValueChangeFinished = { persistSettings() })
-                        Text(tr("Способ открытия бокового меню", "Open side menu using", "Seitenmenü öffnen mit"), fontWeight = FontWeight.SemiBold)
-                        listOf("button" to tr("Кнопка вверху", "Top button", "Schaltfläche oben"), "swipe" to tr("Жест с края экрана", "Swipe from screen edge", "Wischgeste vom Rand")).forEach { (key,label) -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { drawerGesture = key; persistSettings() }) { RadioButton(selected = drawerGesture == key, onClick = { drawerGesture = key; persistSettings() }); Text(label) } }
+                        Text(tr("Размер меню: ${drawerWidthDp} dp", "Menu size: ${drawerWidthDp} dp", "Menügröße: ${drawerWidthDp} dp"), fontWeight = FontWeight.SemiBold)
+                        Slider(value = drawerWidthDp.toFloat(), onValueChange = { drawerWidthDp = it.toInt() }, valueRange = 180f..240f, steps = 11, onValueChangeFinished = { persistSettings() })
+                        Text(tr("Положение меню", "Menu position", "Menüposition"), fontWeight = FontWeight.SemiBold)
+                        listOf("left" to tr("Слева", "Left", "Links"), "right" to tr("Справа", "Right", "Rechts"), "top" to tr("Сверху", "Top", "Oben"), "bottom" to tr("Снизу", "Bottom", "Unten")).forEach { (key, label) ->
+                            Row(Modifier.fillMaxWidth().clickable { drawerPosition = key; persistSettings() }, verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = drawerPosition == key, onClick = { drawerPosition = key; persistSettings() }); Text(label) }
+                        }
                         Text(tr("Действие круглой кнопки рядом с таймером", "Timer shortcut action", "Aktion der Timer-Taste"), fontWeight = FontWeight.SemiBold)
                         listOf("stats" to tr("Статистика", "Statistics", "Statistik"), "achievements" to tr("Достижения", "Achievements", "Erfolge"), "map" to tr("Карта", "Map", "Karte"), "help" to tr("Обучение", "Tutorial", "Anleitung")).forEach { (key,label) -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { actionButton = key; persistSettings() }) { RadioButton(selected = actionButton == key, onClick = { actionButton = key; persistSettings() }); Text(label) } }
                     }
@@ -1128,6 +1098,52 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 Box {
                     AsyncImage(model = mapUri, contentDescription = "Course map", modifier = Modifier.fillMaxSize())
                     IconButton(onClick = { showMap = false }, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).background(Color.Black.copy(alpha = 0.55f), CircleShape)) { Icon(Icons.Default.Close, null, tint = Color.White) }
+                }
+            }
+        }
+    }
+
+    if (drawerOpen) {
+        val horizontal = drawerPosition == "top" || drawerPosition == "bottom"
+        Surface(
+            modifier = Modifier
+                .align(when (drawerPosition) {
+                    "right" -> Alignment.CenterEnd
+                    "top" -> Alignment.TopCenter
+                    "bottom" -> Alignment.BottomCenter
+                    else -> Alignment.CenterStart
+                })
+                .then(if (horizontal) Modifier.fillMaxWidth().heightIn(max = drawerWidthDp.dp) else Modifier.width(drawerWidthDp.dp).fillMaxHeight(0.72f)),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 14.dp,
+            tonalElevation = 5.dp
+        ) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("SuperOrienteering", modifier = Modifier.weight(1f).padding(8.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = { drawerOpen = false }) { Icon(Icons.Default.Close, tr("Закрыть меню", "Close menu", "Menü schließen")) }
+                }
+                HorizontalDivider()
+                NavigationDrawerItem(
+                    label = { Text(cloudAccount?.email ?: tr("Гость · Аккаунт", "Guest · Account", "Gast · Konto"), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    icon = { Icon(Icons.Default.AccountCircle, null) }, selected = false,
+                    onClick = { showAccount = true; drawerOpen = false }
+                )
+                val menuItems = listOf(
+                    "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
+                    "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
+                    "map" to (Icons.Default.Map to tr("Карта", "Map", "Karte")),
+                    "stats" to (Icons.Default.Insights to tr("Статистика", "Statistics", "Statistik")),
+                    "achievements" to (Icons.Default.EmojiEvents to tr("Достижения", "Achievements", "Erfolge")),
+                    "settings" to (Icons.Default.Settings to tr("Настройки", "Settings", "Einstellungen"))
+                )
+                menuItems.forEach { (tab, pair) ->
+                    NavigationDrawerItem(
+                        label = { Text(pair.second) }, icon = { Icon(pair.first, null) },
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab; showSetup = false; drawerOpen = false }
+                    )
                 }
             }
         }
