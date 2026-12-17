@@ -27,6 +27,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -128,11 +129,17 @@ class MainActivity : ComponentActivity() {
                 "ocean" -> Color(0xFF167D9A)
                 "violet" -> Color(0xFF7652A5)
                 "sunset" -> Color(0xFFB85D3B)
+                "rose" -> Color(0xFFB84C78)
+                "amber" -> Color(0xFF9A6A12)
+                "midnight" -> Color(0xFF465D9A)
+                "mint" -> Color(0xFF328879)
+                "coral" -> Color(0xFFD05E54)
+                "graphite" -> Color(0xFF59636E)
                 else -> Forest
             }
             MaterialTheme(
                 colorScheme = if (useDark) darkColorScheme(
-                    primary = when (themeStyle) { "ocean" -> Color(0xFF72CDE0); "violet" -> Color(0xFFC5A6F0); "sunset" -> Color(0xFFFFB18D); else -> Color(0xFF75C99A) }, onPrimary = Color(0xFF092417),
+                    primary = when (themeStyle) { "ocean" -> Color(0xFF72CDE0); "violet" -> Color(0xFFC5A6F0); "sunset" -> Color(0xFFFFB18D); "rose" -> Color(0xFFFFA9C9); "amber" -> Color(0xFFFFD27A); "midnight" -> Color(0xFFA9B9F5); "mint" -> Color(0xFF8FE0CE); "coral" -> Color(0xFFFFA69D); "graphite" -> Color(0xFFC1CAD3); else -> Color(0xFF75C99A) }, onPrimary = Color(0xFF092417),
                     secondary = Color(0xFF9BCDAE), background = Color(0xFF101A14),
                     surface = Color(0xFF1B2921), surfaceVariant = Color(0xFF293A30),
                     onSurface = Color(0xFFE7F0E9), error = Color(0xFFFFB4AB)
@@ -387,7 +394,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var soundEnabled by remember { mutableStateOf(prefs.getBoolean("sound_enabled", true)) }
     var confirmReset by remember { mutableStateOf(prefs.getBoolean("confirm_reset", true)) }
     var drawerGesture by remember { mutableStateOf(prefs.getString("drawer_open", "button") ?: "button") }
-    var drawerWidthDp by remember { mutableIntStateOf(prefs.getInt("drawer_width_dp", 210).let { if (it > 240) 210 else it.coerceIn(180, 240) }) }
+    var drawerWidthDp by remember { mutableIntStateOf(prefs.getInt("drawer_width_dp", 64).let { if (it > 80 || it < 56) 64 else it.coerceIn(56, 80) }) }
     var drawerPosition by remember { mutableStateOf(prefs.getString("drawer_position", "left") ?: "left") }
     var drawerOpen by remember { mutableStateOf(false) }
     var themeStyle by remember { mutableStateOf(prefs.getString("theme_style", "forest") ?: "forest") }
@@ -804,7 +811,13 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { themeMode = key; persistSettings(); activity.recreate() }) { RadioButton(selected = themeMode == key, onClick = { themeMode = key; persistSettings(); activity.recreate() }); Text(label) }
                         }
                         Text(tr("Цветовой стиль", "Color style", "Farbstil"), fontWeight = FontWeight.SemiBold)
-                        listOf("forest" to tr("Лесной", "Forest", "Wald"), "ocean" to tr("Океан", "Ocean", "Ozean"), "violet" to tr("Фиолетовый", "Violet", "Violett"), "sunset" to tr("Закат", "Sunset", "Sonnenuntergang")).forEach { (key,label) ->
+                        listOf(
+                            "forest" to tr("Лесной", "Forest", "Wald"), "ocean" to tr("Океан", "Ocean", "Ozean"),
+                            "violet" to tr("Фиолетовый", "Violet", "Violett"), "sunset" to tr("Закат", "Sunset", "Sonnenuntergang"),
+                            "rose" to tr("Розовый", "Rose", "Rosa"), "amber" to tr("Янтарный", "Amber", "Bernstein"),
+                            "midnight" to tr("Полночь", "Midnight", "Mitternacht"), "mint" to tr("Мята", "Mint", "Minze"),
+                            "coral" to tr("Коралловый", "Coral", "Koralle"), "graphite" to tr("Графит", "Graphite", "Graphit")
+                        ).forEach { (key,label) ->
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { themeStyle = key; persistSettings(); activity.recreate() }) { RadioButton(selected = themeStyle == key, onClick = { themeStyle = key; persistSettings(); activity.recreate() }); Text(label) }
                         }
                     }
@@ -834,8 +847,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 }
                 item {
                     SettingsSection(tr("Навигация", "Navigation", "Navigation")) {
-                        Text(tr("Размер меню: ${drawerWidthDp} dp", "Menu size: ${drawerWidthDp} dp", "Menügröße: ${drawerWidthDp} dp"), fontWeight = FontWeight.SemiBold)
-                        Slider(value = drawerWidthDp.toFloat(), onValueChange = { drawerWidthDp = it.toInt() }, valueRange = 180f..240f, steps = 11, onValueChangeFinished = { persistSettings() })
+                        Text(tr("Толщина панели: ${drawerWidthDp} dp", "Panel thickness: ${drawerWidthDp} dp", "Panelbreite: ${drawerWidthDp} dp"), fontWeight = FontWeight.SemiBold)
+                        Slider(value = drawerWidthDp.toFloat(), onValueChange = { drawerWidthDp = it.toInt() }, valueRange = 56f..80f, steps = 11, onValueChangeFinished = { persistSettings() })
                         Text(tr("Положение меню", "Menu position", "Menüposition"), fontWeight = FontWeight.SemiBold)
                         listOf("left" to tr("Слева", "Left", "Links"), "right" to tr("Справа", "Right", "Rechts"), "top" to tr("Сверху", "Top", "Oben"), "bottom" to tr("Снизу", "Bottom", "Unten")).forEach { (key, label) ->
                             Row(Modifier.fillMaxWidth().clickable { drawerPosition = key; persistSettings() }, verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = drawerPosition == key, onClick = { drawerPosition = key; persistSettings() }); Text(label) }
@@ -1105,6 +1118,15 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
 
     if (drawerOpen) {
         val horizontal = drawerPosition == "top" || drawerPosition == "bottom"
+        val menuItems = listOf(
+            "account" to (Icons.Default.AccountCircle to tr("Аккаунт", "Account", "Konto")),
+            "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
+            "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
+            "map" to (Icons.Default.Map to tr("Карта", "Map", "Karte")),
+            "stats" to (Icons.Default.Insights to tr("Статистика", "Statistics", "Statistik")),
+            "achievements" to (Icons.Default.EmojiEvents to tr("Достижения", "Achievements", "Erfolge")),
+            "settings" to (Icons.Default.Settings to tr("Настройки", "Settings", "Einstellungen"))
+        )
         Surface(
             modifier = Modifier
                 .align(when (drawerPosition) {
@@ -1113,37 +1135,45 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                     "bottom" -> Alignment.BottomCenter
                     else -> Alignment.CenterStart
                 })
-                .then(if (horizontal) Modifier.fillMaxWidth().heightIn(max = drawerWidthDp.dp) else Modifier.width(drawerWidthDp.dp).fillMaxHeight(0.72f)),
-            shape = RoundedCornerShape(20.dp),
+                .then(if (horizontal) Modifier.fillMaxWidth().height(drawerWidthDp.dp) else Modifier.width(drawerWidthDp.dp).fillMaxHeight()),
+            shape = RoundedCornerShape(0.dp),
             color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 14.dp,
-            tonalElevation = 5.dp
+            shadowElevation = 0.dp,
+            tonalElevation = 1.dp
         ) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("SuperOrienteering", modifier = Modifier.weight(1f).padding(8.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    IconButton(onClick = { drawerOpen = false }) { Icon(Icons.Default.Close, tr("Закрыть меню", "Close menu", "Menü schließen")) }
+            if (horizontal) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    menuItems.forEach { (key, pair) ->
+                        val selected = if (key == "account") showAccount else selectedTab == key
+                        IconButton(
+                            onClick = {
+                                if (key == "account") showAccount = true else { selectedTab = key; showSetup = false }
+                                drawerOpen = false
+                            },
+                            modifier = Modifier.size((if (horizontal) 44 else drawerWidthDp - 12).coerceIn(44, 68).dp).clip(RoundedCornerShape(14.dp)).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                        ) { Icon(pair.first, contentDescription = pair.second, tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface) }
+                    }
                 }
-                HorizontalDivider()
-                NavigationDrawerItem(
-                    label = { Text(cloudAccount?.email ?: tr("Гость · Аккаунт", "Guest · Account", "Gast · Konto"), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    icon = { Icon(Icons.Default.AccountCircle, null) }, selected = false,
-                    onClick = { showAccount = true; drawerOpen = false }
-                )
-                val menuItems = listOf(
-                    "home" to (Icons.Default.Home to tr("Главная", "Home", "Startseite")),
-                    "route" to (Icons.Default.Route to tr("Маршрут", "Course", "Strecke")),
-                    "map" to (Icons.Default.Map to tr("Карта", "Map", "Karte")),
-                    "stats" to (Icons.Default.Insights to tr("Статистика", "Statistics", "Statistik")),
-                    "achievements" to (Icons.Default.EmojiEvents to tr("Достижения", "Achievements", "Erfolge")),
-                    "settings" to (Icons.Default.Settings to tr("Настройки", "Settings", "Einstellungen"))
-                )
-                menuItems.forEach { (tab, pair) ->
-                    NavigationDrawerItem(
-                        label = { Text(pair.second) }, icon = { Icon(pair.first, null) },
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab; showSetup = false; drawerOpen = false }
-                    )
+            } else {
+                Column(
+                    Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(vertical = 6.dp, horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    menuItems.forEach { (key, pair) ->
+                        val selected = if (key == "account") showAccount else selectedTab == key
+                        IconButton(
+                            onClick = {
+                                if (key == "account") showAccount = true else { selectedTab = key; showSetup = false }
+                                drawerOpen = false
+                            },
+                            modifier = Modifier.size((if (horizontal) 44 else drawerWidthDp - 12).coerceIn(44, 68).dp).clip(RoundedCornerShape(14.dp)).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                        ) { Icon(pair.first, contentDescription = pair.second, tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface) }
+                    }
                 }
             }
         }
