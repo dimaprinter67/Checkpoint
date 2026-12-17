@@ -20,6 +20,7 @@ import android.os.VibratorManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -384,6 +385,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var soundEnabled by remember { mutableStateOf(prefs.getBoolean("sound_enabled", true)) }
     var confirmReset by remember { mutableStateOf(prefs.getBoolean("confirm_reset", true)) }
     var drawerGesture by remember { mutableStateOf(prefs.getString("drawer_open", "button") ?: "button") }
+    var drawerWidthDp by remember { mutableIntStateOf(prefs.getInt("drawer_width_dp", 304).coerceIn(240, 360)) }
     var themeStyle by remember { mutableStateOf(prefs.getString("theme_style", "forest") ?: "forest") }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -398,6 +400,18 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
     var totalPenaltyMinutes by remember { mutableIntStateOf(prefs.getInt("total_penalty_minutes", 0)) }
     var cleanRuns by remember { mutableIntStateOf(prefs.getInt("clean_runs", 0)) }
 
+    // SO navigation: Back closes the most local surface first, then returns to Home.
+    BackHandler(enabled = drawerState.isOpen || showSetup || showAccount || showMap || assignKey != null || selectedTab != "home") {
+        when {
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            showSetup -> showSetup = false
+            showAccount -> showAccount = false
+            showMap -> showMap = false
+            assignKey != null -> assignKey = null
+            selectedTab != "home" -> selectedTab = "home"
+        }
+    }
+
     fun persistSettings() {
         prefs.edit().putString("lang", language).putString("map_uri", mapUri)
             .putInt("point_count", pointCount).putInt("penalty_per_mistake", penaltyPerMistake)
@@ -406,7 +420,7 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
             .putBoolean("require_start_button", requireStartButton).putBoolean("keep_screen_on", keepScreenOn)
             .putBoolean("vibration_enabled", vibrationEnabled).putBoolean("sound_enabled", soundEnabled)
             .putBoolean("confirm_reset", confirmReset).putString("drawer_open", drawerGesture)
-            .putString("theme_style", themeStyle).putString("checkpoint_order", checkpointOrder.joinToString(","))
+            .putInt("drawer_width_dp", drawerWidthDp).putString("theme_style", themeStyle).putString("checkpoint_order", checkpointOrder.joinToString(","))
             .putString("codes", codes.entries.joinToString("|") { "${it.key}=${it.value}" }).apply()
     }
     fun persistRun() {
@@ -604,7 +618,10 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
         drawerState = drawerState,
         gesturesEnabled = drawerGesture == "swipe",
         drawerContent = {
-            ModalDrawerSheet {
+            ModalDrawerSheet(
+                modifier = Modifier.width(drawerWidthDp.dp),
+                drawerShape = RoundedCornerShape(topEnd = 26.dp, bottomEnd = 26.dp)
+            ) {
                 Text("SuperOrienteering", modifier = Modifier.padding(20.dp), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 HorizontalDivider()
                 NavigationDrawerItem(
@@ -849,6 +866,8 @@ fun SuperOrienteerScreen(activity: MainActivity, setNfcListener: (((String) -> U
                 }
                 item {
                     SettingsSection(tr("Навигация", "Navigation", "Navigation")) {
+                        Text(tr("Ширина бокового меню: ${drawerWidthDp} dp", "Side menu width: ${drawerWidthDp} dp", "Seitenmenübreite: ${drawerWidthDp} dp"), fontWeight = FontWeight.SemiBold)
+                        Slider(value = drawerWidthDp.toFloat(), onValueChange = { drawerWidthDp = it.toInt() }, valueRange = 240f..360f, steps = 11, onValueChangeFinished = { persistSettings() })
                         Text(tr("Способ открытия бокового меню", "Open side menu using", "Seitenmenü öffnen mit"), fontWeight = FontWeight.SemiBold)
                         listOf("button" to tr("Кнопка вверху", "Top button", "Schaltfläche oben"), "swipe" to tr("Жест с края экрана", "Swipe from screen edge", "Wischgeste vom Rand")).forEach { (key,label) -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { drawerGesture = key; persistSettings() }) { RadioButton(selected = drawerGesture == key, onClick = { drawerGesture = key; persistSettings() }); Text(label) } }
                         Text(tr("Действие круглой кнопки рядом с таймером", "Timer shortcut action", "Aktion der Timer-Taste"), fontWeight = FontWeight.SemiBold)
